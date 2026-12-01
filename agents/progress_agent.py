@@ -19,14 +19,6 @@ from mcp_tools.mcp_server import _norm, _title_key, clean_text, to_int
 # Load environment variables on startup for standalone execution support
 dotenv.load_dotenv(override=True)
 
-AGENT_SKILLS = {
-    "ProgressAgent": ["anilist_query", "reading_status_extraction"]
-}
-
-def get_agent_skills() -> list[str]:
-    """Expose agent skills for rubric compliance."""
-    return AGENT_SKILLS["ProgressAgent"]
-
 # ── GraphQL Queries ──────────────────────────────────────────────────────────
 
 SEARCH_MANGA_QUERY = """

@@ -34,7 +34,7 @@ from schemas import (
     CommunityOutput,
 )
 from guardrails import validate_and_sanitize
-from memory import load_memory, save_memory, get_previous_chapters
+from memory import save_memory, get_previous_chapters
 from agents import progress_agent, tracker_agent, recommendation_agent, community_agent
 from errors import normalize_error
 import dotenv
@@ -103,16 +103,13 @@ class CoordinatorResult:
 def _check_up_to_date(
     chapters_read: int,
     total_chapters: Optional[int],
-    user_list_status: str,
-    manga_status: Optional[str]
+    user_list_status: str
 ) -> tuple[bool, str]:
     """Single source of truth to check if the user is caught up with the manga."""
     if user_list_status == "COMPLETED":
         return True, "User marked the series as completed on AniList."
     if total_chapters is not None and total_chapters > 0 and chapters_read >= total_chapters:
         return True, f"User has read all {total_chapters} chapters of the series."
-    if manga_status == "FINISHED" and total_chapters is not None and total_chapters > 0 and chapters_read >= total_chapters:
-        return True, f"Manga is finished and user has read all {total_chapters} chapters."
     return False, ""
 
 
@@ -192,7 +189,6 @@ def run(
         chapters_read=progress.chapters_read,
         total_chapters=progress.total_chapters,
         user_list_status=progress.status,
-        manga_status=progress.manga_status,
     )
 
     lookup_failed = progress.status in ("NOT_FOUND", "API_ERROR", "USER_NOT_FOUND", "ERROR")
@@ -316,8 +312,6 @@ def run(
                     series_name=progress.series or series_name,
                     chapters_read=progress.chapters_read,
                     safe_resume_chapter=adaptation.safe_resume_chapter,
-                    anime_status=adaptation.anime_status,
-                    manga_status=progress.manga_status,
                     total_chapters=progress.total_chapters,
                     user_list_status=progress.status,
                     aliases=progress.aliases,

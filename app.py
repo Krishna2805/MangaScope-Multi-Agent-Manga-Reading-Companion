@@ -144,12 +144,6 @@ st.markdown("""
         font-weight: 700;
         color: #667eea;
     }
-    .result-card .card-label {
-        font-size: 0.85rem;
-        color: #aaa;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-    }
     .result-card .card-note {
         font-size: 0.92rem;
         color: #ccc;
@@ -379,8 +373,6 @@ elif run_button:
             st.session_state.memory_note = ""
 
             # Staged rendering — each agent step is visible
-            agent_statuses = {}
-
             with st.status("🔍 Running MangaScope analysis...", expanded=True) as status:
                 step_containers = {
                     "progress": st.empty(),
@@ -426,7 +418,7 @@ elif run_button:
                     st.session_state.report_inputs = (username, series_name)
                     st.session_state.memory_note = result.memory_note
                     if result.report.progress.agent_status == "success":
-                        st.query_params["user"] = result.report.username  # remembered in the URL only
+                        st.query_params["user"] = result.report.username  # refill the username when a bookmark is opened
 
             if result.validation_error:
                 st.error(result.validation_error)

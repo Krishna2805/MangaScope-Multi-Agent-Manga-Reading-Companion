@@ -16,14 +16,6 @@ import dotenv
 from mcp_tools import mcp_server
 from mcp_tools.mcp_server import check_evidence, clean_text, extract_json_block, to_int
 
-AGENT_SKILLS = {
-    "RecommendationAgent": ["arc_recommendation", "constraint_reasoning"]
-}
-
-def get_agent_skills() -> list[str]:
-    """Expose agent skills for rubric compliance."""
-    return AGENT_SKILLS["RecommendationAgent"]
-
 from schemas import RecommendationOutput
 from errors import normalize_error
 
@@ -159,8 +151,7 @@ def run(
     series_name: str,
     chapters_read: int,
     safe_resume_chapter: int | None,
-    anime_status: str = "UNKNOWN",
-    manga_status: Optional[str] = None,
+    *,
     total_chapters: Optional[int] = None,
     user_list_status: Optional[str] = None,
     aliases: list[str] | None = None,
@@ -181,9 +172,6 @@ def run(
         elif total_chapters is not None and total_chapters > 0 and chapters_read >= total_chapters:
             is_caught_up = True
             caught_up_reason = f"You have read all {total_chapters} chapters of this series."
-        elif manga_status == "FINISHED" and total_chapters is not None and total_chapters > 0 and chapters_read >= total_chapters:
-            is_caught_up = True
-            caught_up_reason = "The manga is finished and you have read all chapters."
         elif total_chapters is not None and total_chapters > 0 and safe_resume_chapter is not None and safe_resume_chapter > total_chapters:
             is_caught_up = True
             caught_up_reason = f"The anime adaptation (resuming at Chapter {safe_resume_chapter}) has already covered the entire manga (which has {total_chapters} chapters)."

@@ -7,10 +7,10 @@ Works out where to resume the manga from what the user has actually watched.
      and the user's watch progress for each. No aired adaptation -> answer directly, no LLM.
   2. The furthest entry the user watched decides the question:
        finished it      -> resume after the last chapter that entry adapts
-       partway through  -> resume at the first chapter that entry adapts (nothing skipped)
+       partway through  -> use the watched episode’s mapping, falling back to the start of the season
        watched nothing  -> assume the whole aired anime was watched (and say so)
   3. Per-entry chapter numbers come from the local mapping store (user-locked: confidence high,
-     never expire) or from the Groq LLM over a live web search. A web number is kept only if the
+     never expire), then the fan wiki, then Groq over a live web search. An LLM number is kept only if the
      model quotes the source sentence that states it (confidence low, cached MAPPING_TTL_DAYS days);
      otherwise it is dropped (confidence unknown) and the user can enter it with Verify & Lock.
 """
@@ -29,14 +29,6 @@ from typing import Optional
 import dotenv
 from mcp_tools import mcp_server
 from mcp_tools.mcp_server import check_evidence, clean_text, extract_json_block, safe_href, to_int
-
-AGENT_SKILLS = {
-    "TrackerAgent": ["anime_manga_mapping", "chapter_alignment"]
-}
-
-def get_agent_skills() -> list[str]:
-    """Expose agent skills for rubric compliance."""
-    return AGENT_SKILLS["TrackerAgent"]
 
 from schemas import AdaptationOutput, AnimeEntry
 from errors import normalize_error

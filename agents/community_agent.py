@@ -22,14 +22,6 @@ import dotenv
 from mcp_tools import mcp_server
 from mcp_tools.mcp_server import check_evidence, extract_json_block
 
-AGENT_SKILLS = {
-    "CommunityAgent": ["web_retrieval", "discussion_summarization"]
-}
-
-def get_agent_skills() -> list[str]:
-    """Expose agent skills for rubric compliance."""
-    return AGENT_SKILLS["CommunityAgent"]
-
 from schemas import CommunityOutput
 from errors import normalize_error
 
