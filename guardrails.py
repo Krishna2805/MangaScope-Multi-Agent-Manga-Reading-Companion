@@ -2,10 +2,12 @@
 MangaScope — Input validation and sanitization.
 
 Runs before the Coordinator starts. Both fields are validated and sanitized
-so that malformed inputs never reach the GraphQL query builder or Gemini prompts.
+so that malformed inputs never reach the GraphQL query builder or LLM prompts.
 """
 
 import re
+
+from mcp_tools.mcp_server import clean_text
 
 BLOCKED_SERIES_KEYWORDS = ["hentai", "explicit", "adult"]
 USERNAME_PATTERN = re.compile(r'^[a-zA-Z0-9_-]+$')
@@ -22,9 +24,9 @@ def validate_and_sanitize(
     Returns:
         (is_valid, error_message, sanitized_username, sanitized_series)
     """
-    # Step 1 — trim whitespace
-    username = username.strip()
-    series_name = series_name.strip()
+    # Step 1 — drop invisible characters (zero-width, bidi overrides, control codes), then trim whitespace
+    username = clean_text(username).strip()
+    series_name = clean_text(series_name).strip()
 
     # Step 2 — empty checks
     if not username:
@@ -52,7 +54,7 @@ def validate_and_sanitize(
     if not USERNAME_PATTERN.match(username):
         return (
             False,
-            "Username can only contain letters, numbers, and underscores.",
+            "Username can only contain letters, numbers, underscores, and hyphens.",
             username,
             series_name,
         )

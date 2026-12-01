@@ -21,6 +21,8 @@ human-readable message. The report is NEVER missing a section.
 
 from __future__ import annotations
 
+import json
+import os
 from datetime import datetime
 from typing import Callable, Optional
 
@@ -37,7 +39,7 @@ from agents import progress_agent, tracker_agent, recommendation_agent, communit
 from errors import normalize_error
 import dotenv
 
-# Load environment variables (such as GEMINI_API_KEY)
+# Load environment variables (such as GROQ_API_KEY)
 dotenv.load_dotenv(override=True)
 
 
@@ -81,7 +83,6 @@ def _fallback_community(series: str, error: str = "") -> CommunityOutput:
         agent_status="fallback",
         series=series,
         top_discussion_summary=msg,
-        source="none",
         message=msg,
     )
 
@@ -150,7 +151,7 @@ def run(
 
     # ── Step 0.5: Load memory (personalization only) ─────────────────────
     prev_chapters = get_previous_chapters(username, series_name)
-    if prev_chapters is not None:
+    if prev_chapters:
         result.previous_chapters = prev_chapters
         result.memory_note = (
             f"Last time you checked, you were at Chapter {prev_chapters}."
@@ -194,7 +195,26 @@ def run(
         manga_status=progress.manga_status,
     )
 
-    if is_caught_up:
+    lookup_failed = progress.status in ("NOT_FOUND", "API_ERROR", "USER_NOT_FOUND", "ERROR")
+
+    if lookup_failed:
+        # AniList could not confirm the user/title: no LLM calls, nothing cached, memory untouched
+        result.trace.append(f"[Stop] AniList lookup failed ({progress.status}). Skipping tracker and recommendation.")
+        adaptation = AdaptationOutput(
+            agent_status="skipped",
+            series=progress.series or series_name,
+            anime_status="UNKNOWN",
+            message="Skipped because the AniList lookup failed.",
+        )
+        recommendation = RecommendationOutput(
+            agent_status="skipped",
+            reading_priority="unknown",
+            message="Skipped because the AniList lookup failed.",
+        )
+        step("tracker", "Skipped — AniList lookup failed")
+        step("recommendation", "Skipped — AniList lookup failed")
+
+    elif is_caught_up:
         # User is caught up: skip tracking and recommendations programmatically (Issue 1 & Gap 4)
         result.trace.append(f"[CaughtUp] Upfront caught-up trigger hit: {caught_up_reason}. Skipping tracker and LLM recommendation.")
         
@@ -243,37 +263,23 @@ def run(
         try:
             adaptation = tracker_agent.run(
                 series_name=progress.series or series_name,
-                anilist_id=progress.anilist_id,
+                anime_entries=progress.anime_entries,
+                aliases=progress.aliases,
+                anime_list_error=progress.anime_list_error,
+                manga_chapters=progress.total_chapters,
             )
             result.trace.append(
                 f"[Tracker] Mapping complete. anime_status={adaptation.anime_status}, "
                 f"safe_resume_chapter={adaptation.safe_resume_chapter}, confidence={adaptation.confidence}."
             )
-            tool_used = ["mcp.gemini_search_tool"] if adaptation.confidence == "low" else []
+            tool_used = ["mcp.llm_search_tool"] * adaptation.llm_calls
             result.execution_trace.append({
                 "agent": "TrackerAgent",
                 "skill_used": "anime_manga_mapping",
                 "input": f"series_name={progress.series or series_name}",
-                "output_summary": f"anime_status={adaptation.anime_status}, safe_resume={adaptation.safe_resume_chapter}",
+                "output_summary": f"basis={adaptation.basis}, anime_status={adaptation.anime_status}, safe_resume={adaptation.safe_resume_chapter}, confidence={adaptation.confidence}",
                 "tool_calls": tool_used
             })
-            # Automatically cache Gemini's tracker result as an unverified mapping
-            if adaptation.agent_status == "success" and adaptation.confidence == "low":
-                try:
-                    tracker_agent.register_verified_mapping(
-                        series_name=progress.series or series_name,
-                        mapping_data={
-                            "anime_status": adaptation.anime_status,
-                            "anime_episodes_aired": adaptation.anime_episodes_aired,
-                            "manga_chapter_equivalent": adaptation.manga_chapter_equivalent,
-                            "safe_resume_chapter": adaptation.safe_resume_chapter,
-                            "confidence": "low",
-                            "note": adaptation.note,
-                        }
-                    )
-                    result.trace.append("[Tracker] Cached low-confidence estimate to local verified mappings database.")
-                except Exception as cache_err:
-                    result.trace.append(f"[Tracker] Failed to cache estimate: {cache_err}")
         except Exception as e:
             norm = normalize_error(e, "Adaptation Tracker")
             adaptation = _fallback_adaptation(series_name, norm["message"])
@@ -283,12 +289,13 @@ def run(
                 "skill_used": "anime_manga_mapping",
                 "input": f"series_name={progress.series or series_name}",
                 "output_summary": f"failed: {norm['message']}",
-                "tool_calls": ["mcp.gemini_search_tool"]
+                "tool_calls": ["mcp.llm_search_tool"]
             })
         step("tracker", f"Done — confidence: {adaptation.confidence}")
 
         # ── Step 3: Recommendation Agent (Dependency Chain Guard) ────────────
-        tracker_failed = (adaptation.agent_status == "fallback" or adaptation.safe_resume_chapter is None)
+        # Without a safe resume chapter the recommendation simply starts at chapters_read + 1
+        tracker_failed = adaptation.agent_status == "fallback"
         
         if tracker_failed:
             # Issue 1: Block recommendation agent from running with invalid bounds
@@ -313,6 +320,7 @@ def run(
                     manga_status=progress.manga_status,
                     total_chapters=progress.total_chapters,
                     user_list_status=progress.status,
+                    aliases=progress.aliases,
                 )
                 result.trace.append(
                     f"[Recommendation] Generated. next_arc={recommendation.next_arc}, "
@@ -323,7 +331,7 @@ def run(
                     "skill_used": "arc_recommendation",
                     "input": f"chapters_read={progress.chapters_read}, safe_resume={adaptation.safe_resume_chapter}",
                     "output_summary": f"next_arc={recommendation.next_arc}, start_chapter={recommendation.start_chapter}",
-                    "tool_calls": ["mcp.gemini_search_tool"]
+                    "tool_calls": ["mcp.llm_search_tool"]
                 })
             except Exception as e:
                 norm = normalize_error(e, "Recommendation Agent")
@@ -334,22 +342,22 @@ def run(
                     "skill_used": "arc_recommendation",
                     "input": f"chapters_read={progress.chapters_read}, safe_resume={adaptation.safe_resume_chapter}",
                     "output_summary": f"failed: {norm['message']}",
-                    "tool_calls": ["mcp.gemini_search_tool"]
+                    "tool_calls": ["mcp.llm_search_tool"]
                 })
             step("recommendation", f"Done — priority: {recommendation.reading_priority}")
 
     # ── Step 4: Community Context Agent ──────────────────────────────────
-    if fetch_community:
+    if fetch_community and not lookup_failed:
         step("community", "Fetching community discussion...")
         try:
-            community = community_agent.run(progress.series or series_name)
-            result.trace.append(f"[Community] Fetch complete. Status={community.agent_status}, Source={community.source}.")
+            community = community_agent.run(progress.series or series_name, progress.aliases)
+            result.trace.append(f"[Community] Fetch complete. Status={community.agent_status}, search={community.search_status}.")
             result.execution_trace.append({
                 "agent": "CommunityAgent",
                 "skill_used": "web_retrieval",
                 "input": f"series={progress.series or series_name}",
-                "output_summary": f"status={community.agent_status}, source={community.source}",
-                "tool_calls": ["mcp.gemini_search_tool"]
+                "output_summary": f"status={community.agent_status}, search={community.search_status}",
+                "tool_calls": ["mcp.llm_search_tool"]
             })
         except Exception as e:
             norm = normalize_error(e, "Community Context Agent")
@@ -360,7 +368,7 @@ def run(
                 "skill_used": "web_retrieval",
                 "input": f"series={progress.series or series_name}",
                 "output_summary": f"failed: {norm['message']}",
-                "tool_calls": ["mcp.gemini_search_tool"]
+                "tool_calls": ["mcp.llm_search_tool"]
             })
         step("community", "Done")
     else:
@@ -368,7 +376,6 @@ def run(
             agent_status="skipped",
             series=progress.series or series_name,
             top_discussion_summary="Community buzz may contain spoilers. Click below to fetch.",
-            source="none",
             message="Skipped to prevent spoilers and optimize API usage.",
         )
         result.trace.append("[Community] Skipped on-demand community context retrieval.")
@@ -397,9 +404,17 @@ def run(
             
             # Recalculate remaining chapters if possible
             if recommendation.end_chapter is not None and recommendation.end_chapter >= min_required_chapter:
-                recommendation.estimated_chapters_remaining = recommendation.end_chapter - min_required_chapter
+                recommendation.estimated_chapters_remaining = recommendation.end_chapter - min_required_chapter + 1
             else:
                 recommendation.estimated_chapters_remaining = None
+
+    # Unknown anime end point: the recommendation starts at chapters_read + 1, so warn anime watchers
+    if (recommendation.agent_status == "success" and recommendation.reading_priority != "up_to_date"
+            and adaptation.agent_status == "success" and adaptation.safe_resume_chapter is None):
+        recommendation.description += (
+            " [The manga chapter matching your anime progress is unknown, so this starts right after your"
+            " manga progress; chapters the anime covered may come first.]"
+        )
 
     # Guarantee non-null fields on error/fallbacks to protect UI (Issue 3)
     if progress.agent_status != "success":
@@ -425,21 +440,23 @@ def run(
     )
     result.report = report
 
-    # ── Step 6: Save memory ──────────────────────────────────────────────
+    # ── Step 6: Save memory (only after a successful lookup of a title in the user's list) ──
     try:
-        save_memory(
-            username=username,
-            series=progress.series or series_name,
-            chapters_read=progress.chapters_read,
-            recommendation_given=recommendation.next_arc,
-        )
+        if progress.agent_status == "success" and progress.status != "NOT_IN_LIST":
+            save_memory(
+                username=username,
+                series=progress.series or series_name,
+                chapters_read=progress.chapters_read,
+                recommendation_given=recommendation.next_arc,
+            )
     except Exception:
         pass  # Memory save failure is non-critical
 
     # ── Step 7: Save Trace Log to Project Workspace (Gap 5) ───────────────
     try:
-        import json
-        trace_file = "c:/Files/Coding/antigravity demo kaggle course/mangascope/mangascope_trace.json"
+        trace_file = os.environ.get("MANGASCOPE_TRACE_FILE") or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "mangascope_trace.json"
+        )
         with open(trace_file, "w", encoding="utf-8") as tf:
             json.dump({
                 "timestamp": datetime.now().isoformat(),

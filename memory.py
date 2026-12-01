@@ -10,17 +10,32 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
+import threading
+import unicodedata
 from datetime import datetime
 from typing import Optional
 
 from schemas import UserMemory
 
 MEMORY_FILE = os.path.join(os.path.dirname(__file__), "memory.json")
+_LOCK = threading.RLock()  # Streamlit sessions are threads of one process: serialize read-modify-write
 
 
 def _clean_title(title: str) -> str:
-    """Normalize a series name for comparison by removing non-alphanumeric characters."""
-    return re.sub(r'[^a-z0-9]', '', title.lower())
+    """Normalize a series name for comparison: letters and digits of any script, case-folded (進撃の巨人 stays distinct)."""
+    return "".join(ch for ch in unicodedata.normalize("NFKC", str(title or "")).casefold() if ch.isalnum())
+
+
+def _read_all() -> list:
+    """All user records; an unreadable or malformed file counts as empty (personalization is optional)."""
+    try:
+        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError, RecursionError):  # missing, invalid JSON, invalid UTF-8, nesting bomb
+        return []
+    raw = [raw] if isinstance(raw, dict) else raw
+    return [r for r in raw if isinstance(r, dict) and isinstance(r.get("username"), str)] if isinstance(raw, list) else []
 
 
 def load_memory(username: str) -> Optional[UserMemory]:
@@ -28,24 +43,12 @@ def load_memory(username: str) -> Optional[UserMemory]:
     Load memory for a specific user from memory.json.
     Returns None if no memory exists or the file is corrupted.
     """
-    if not os.path.exists(MEMORY_FILE):
-        return None
-
-    try:
-        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return None
-
-    # memory.json stores a list of user records
-    if isinstance(data, list):
-        for entry in data:
-            if entry.get("username", "").lower() == username.lower():
+    for entry in _read_all():
+        if entry["username"].lower() == username.lower():
+            try:
                 return UserMemory(**entry)
-    elif isinstance(data, dict):
-        if data.get("username", "").lower() == username.lower():
-            return UserMemory(**data)
-
+            except Exception:  # schema-invalid record: ignore it rather than abort the analysis
+                return None
     return None
 
 
@@ -59,18 +62,12 @@ def save_memory(
     Save or update memory for a user+series combination.
     Merges into existing memory.json without overwriting other users/series.
     """
-    # Load existing data
-    all_users: list[dict] = []
-    if os.path.exists(MEMORY_FILE):
-        try:
-            with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-                if isinstance(raw, list):
-                    all_users = raw
-                elif isinstance(raw, dict):
-                    all_users = [raw]
-        except (json.JSONDecodeError, OSError):
-            all_users = []
+    with _LOCK:
+        _save_locked(username, series, chapters_read, recommendation_given)
+
+
+def _save_locked(username: str, series: str, chapters_read: int, recommendation_given: Optional[str]) -> None:
+    all_users = _read_all()
 
     # Find or create user entry
     user_entry = None
@@ -92,8 +89,10 @@ def save_memory(
 
     # Find or create series entry within user
     series_found = False
-    for s in user_entry.setdefault("series_history", []):
-        if _clean_title(s.get("series", "")) == _clean_title(series):
+    if not isinstance(user_entry.get("series_history"), list):
+        user_entry["series_history"] = []
+    for s in user_entry["series_history"]:
+        if isinstance(s, dict) and _clean_title(s.get("series", "")) == _clean_title(series):
             # Update the stored name to match the latest casing/branding (like [Oshi no Ko])
             s["series"] = series
             s["chapters_read_at_last_run"] = chapters_read
@@ -109,10 +108,12 @@ def save_memory(
             "recommendation_given": recommendation_given,
         })
 
-    # Write back
+    # Write back atomically: a crash mid-write never leaves a truncated memory.json
     try:
-        with open(MEMORY_FILE, "w", encoding="utf-8") as f:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(MEMORY_FILE)), suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(all_users, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, MEMORY_FILE)
     except OSError:
         pass
 

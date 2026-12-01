@@ -14,6 +14,9 @@ mangascope_trace.json
 .*.local.md
 memory.json
 
+# Runtime mapping cache (created from agents/verified_mappings.example.json on first run)
+agents/verified_mappings.json
+
 # Python cache / builds
 __pycache__/
 *.pyc
@@ -27,5 +30,9 @@ venv/
 .venv/
 env/
 
-# Streamlit config / cache
-.streamlit/
+# Streamlit: secrets and local files stay ignored; the shared hardening config is tracked
+.streamlit/*
+!.streamlit/config.toml
+
+# Temp files left only if a mappings or memory write is interrupted
+*.tmp

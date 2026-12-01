@@ -1,0 +1,12 @@
+# MangaScope runs locally: listen on this machine only, cap uploads (mapping imports are tiny).
+[server]
+address = "localhost"
+maxUploadSize = 1
+enableXsrfProtection = true
+enableCORS = true
+
+[browser]
+gatherUsageStats = false
+
+[client]
+showErrorDetails = "none"
