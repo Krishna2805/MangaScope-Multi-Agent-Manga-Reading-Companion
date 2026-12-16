@@ -10,14 +10,10 @@ Critical: GraphQL APIs return HTTP 200 even on logical failures. Both the
 
 from __future__ import annotations
 
-import dotenv
 from schemas import AnimeEntry, ProgressOutput
 from errors import normalize_error
 from mcp_tools import mcp_server
 from mcp_tools.mcp_server import _norm, _title_key, clean_text, to_int
-
-# Load environment variables on startup for standalone execution support
-dotenv.load_dotenv(override=True)
 
 # ── GraphQL Queries ──────────────────────────────────────────────────────────
 
@@ -98,15 +94,6 @@ query ($userName: String, $mediaId: Int) {
     progress
     progressVolumes
     score
-    media {
-      id
-      title {
-        romaji
-        english
-      }
-      status
-      chapters
-    }
   }
 }
 """
@@ -197,10 +184,10 @@ def _best_match(query: str, candidates: list[dict]):
     return best if score(best)[0] else candidates[0]
 
 
-def _search_manga(series_name: str) -> tuple[int | None, str, list[str], list[AnimeEntry]]:
+def _search_manga(series_name: str) -> tuple[dict | None, str, list[str], list[AnimeEntry]]:
     """
     Search AniList for a manga by name.
-    Returns (anilist_id, resolved_title, aliases, anime_entries), or (None, "", [], []) when AniList has no such title.
+    Returns (media, resolved_title, aliases, anime_entries), or (None, "", [], []) when AniList has no such title.
     aliases are the other titles (romaji/english and the name the user typed) for web search matching.
     Raises RuntimeError when AniList could not be queried (network, 5xx, rate limit, bad JSON, GraphQL errors).
     """
@@ -216,22 +203,12 @@ def _search_manga(series_name: str) -> tuple[int | None, str, list[str], list[An
         title = clean_text(titles.get("english") or titles.get("romaji") or series_name)[:200]
         names = (titles.get("english"), titles.get("romaji"), series_name)
         aliases = list(dict.fromkeys(clean_text(n)[:200] for n in names if n and clean_text(n)[:200] != title))
-        return media["id"], title, aliases, _anime_entries(media)
+        return media, title, aliases, _anime_entries(media)
     if status_code == 404 or (status_code == 200 and not data.get("errors") and "error" not in data):
         return None, "", [], []  # AniList answered: no such title
     errors = data.get("errors") or [{}]
     detail = data.get("error") or errors[0].get("message") or "no details"
     raise RuntimeError(f"AniList request failed (HTTP {status_code}): {str(detail)[:200]}")
-
-
-def _user_exists(username: str) -> bool | None:
-    """True/False if AniList answered, None if it could not be asked."""
-    data, status_code = _anilist_request(USER_QUERY, {"userName": username})
-    if (data.get("data") or {}).get("User"):
-        return True
-    if status_code == 404:
-        return False
-    return None
 
 
 def run(username: str, series_name: str) -> ProgressOutput:
@@ -245,7 +222,7 @@ def run(username: str, series_name: str) -> ProgressOutput:
     """
     # Step 1 — Resolve manga ID
     try:
-        manga_id, resolved_title, aliases, anime_entries = _search_manga(series_name)
+        media, resolved_title, aliases, anime_entries = _search_manga(series_name)
     except Exception as e:
         return ProgressOutput(
             agent_status="fallback",
@@ -254,7 +231,7 @@ def run(username: str, series_name: str) -> ProgressOutput:
             message=f"Could not query AniList, so progress is unknown: {e}",
         )
 
-    if manga_id is None:
+    if media is None:
         return ProgressOutput(
             agent_status="fallback",
             series=series_name,
@@ -262,8 +239,9 @@ def run(username: str, series_name: str) -> ProgressOutput:
             message=f"AniList has no manga titled '{series_name}' (it may be an anime original or misspelled).",
         )
 
-    out = _list_progress(username, manga_id, resolved_title)
+    out = _list_progress(username, media["id"], resolved_title)
     out.aliases = aliases
+    out.manga_status, out.total_chapters = media.get("status"), media.get("chapters")  # known even if not in the user's list
     if out.agent_status == "success":
         try:
             out.anime_list_error = _attach_watch_progress(username, anime_entries)
@@ -286,9 +264,8 @@ def _list_progress(username: str, manga_id: int, resolved_title: str) -> Progres
         return ProgressOutput(
             agent_status="fallback",
             series=resolved_title,
-            anilist_id=manga_id,
             status="API_ERROR",
-            message=norm["message"],
+            message=norm,
         )
 
     # Step 2a — Handle HTTP-level errors (AniList uses 404 for "not in list")
@@ -296,7 +273,6 @@ def _list_progress(username: str, manga_id: int, resolved_title: str) -> Progres
         return ProgressOutput(
             agent_status="success",
             series=resolved_title,
-            anilist_id=manga_id,
             status="NOT_IN_LIST",
             message=f"'{resolved_title}' is not in {username}'s manga list.",
         )
@@ -306,67 +282,55 @@ def _list_progress(username: str, manga_id: int, resolved_title: str) -> Progres
             error_msg = data["errors"][0].get("message", "")
         error_msg = error_msg or data.get("error", "")
         # AniList answers an unknown user with a generic 500; ask directly whether the user exists
-        if _user_exists(username) is False:
+        if _anilist_request(USER_QUERY, {"userName": username})[1] == 404:
             return ProgressOutput(
                 agent_status="fallback",
                 series=resolved_title,
-                anilist_id=manga_id,
                 status="USER_NOT_FOUND",
                 message=f"AniList user '{username}' does not exist.",
             )
         return ProgressOutput(
             agent_status="fallback",
             series=resolved_title,
-            anilist_id=manga_id,
             status="API_ERROR",
             message=f"AniList error (HTTP {status_code}): {error_msg or 'no details'}",
         )
 
     # Step 2a — Check for API-level errors (GraphQL returns 200 on errors!)
-    if "errors" in data:
+    if data.get("errors"):
         error_msg = data["errors"][0].get("message", "Unknown AniList error")
         # "Not Found." usually means the user has no entry for this manga
         if "not found" in error_msg.lower():
             return ProgressOutput(
                 agent_status="success",
                 series=resolved_title,
-                anilist_id=manga_id,
                 status="NOT_IN_LIST",
                 message=f"'{resolved_title}' is not in {username}'s manga list.",
             )
         return ProgressOutput(
             agent_status="fallback",
             series=resolved_title,
-            anilist_id=manga_id,
             status="API_ERROR",
             message=error_msg,
         )
 
     # Step 2b — Check for null data
-    media_list = data.get("data", {}).get("MediaList")
+    media_list = (data.get("data") or {}).get("MediaList")
     if media_list is None:
         return ProgressOutput(
             agent_status="success",
             series=resolved_title,
-            anilist_id=manga_id,
             status="NOT_IN_LIST",
             message=f"'{resolved_title}' is not in {username}'s manga list.",
         )
 
     # Step 3 — Parse the response
-    media_data = media_list.get("media", {})
-    manga_status = media_data.get("status")
-    total_chapters = media_data.get("chapters")
-
     return ProgressOutput(
         agent_status="success",
         series=resolved_title,
-        anilist_id=manga_id,
         status=media_list.get("status") if media_list.get("status") in USER_LIST_STATUSES else "UNKNOWN",
         chapters_read=media_list.get("progress", 0) or 0,
         volumes_read=media_list.get("progressVolumes", 0) or 0,
         user_score=media_list.get("score"),
-        manga_status=manga_status,
-        total_chapters=total_chapters,
         message="Successfully retrieved reading progress.",
     )

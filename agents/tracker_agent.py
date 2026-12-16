@@ -11,8 +11,9 @@ Works out where to resume the manga from what the user has actually watched.
        watched nothing  -> assume the whole aired anime was watched (and say so)
   3. Per-entry chapter numbers come from the local mapping store (user-locked: confidence high,
      never expire), then the fan wiki, then Groq over a live web search. An LLM number is kept only if the
-     model quotes the source sentence that states it (confidence low, cached MAPPING_TTL_DAYS days);
-     otherwise it is dropped (confidence unknown) and the user can enter it with Verify & Lock.
+     model quotes the source sentence that states it; otherwise it is dropped (confidence unknown) and the
+     user can enter it with Verify & Lock. Wiki and quoted numbers have confidence low and, for a finished
+     season, are cached for MAPPING_TTL_DAYS days.
 """
 
 from __future__ import annotations
@@ -21,20 +22,16 @@ import json
 import os
 import re
 import shutil
-import tempfile
 import threading
 from datetime import date, datetime
 from typing import Optional
 
-import dotenv
 from mcp_tools import mcp_server
 from mcp_tools.mcp_server import check_evidence, clean_text, extract_json_block, safe_href, to_int
 
+from memory import read_json, write_json
 from schemas import AdaptationOutput, AnimeEntry
 from errors import normalize_error
-
-# Load environment variables on startup for standalone execution support
-dotenv.load_dotenv(override=True)
 
 # Runtime mapping store (git-ignored) and the tracked seed it is created from on first run
 MAPPINGS_FILE = os.path.join(os.path.dirname(__file__), "verified_mappings.json")
@@ -68,36 +65,23 @@ def _is_fresh(entry: dict) -> bool:
 
 
 def _read_store() -> dict:
-    """All stored entries (creating the runtime file from the seed on first run). A corrupt file is set aside."""
+    """
+    All stored entries (creating the runtime file from the seed on first run). A corrupt file is set aside.
+    Raises OSError when the store cannot be read: code that saves must stop, code that only reads uses _load_store.
+    """
     with _STORE_LOCK:
         if not os.path.exists(MAPPINGS_FILE) and os.path.exists(SEED_FILE):
             shutil.copyfile(SEED_FILE, MAPPINGS_FILE)
-        try:
-            with open(MAPPINGS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except FileNotFoundError:
-            return {}
-        except (OSError, ValueError, RecursionError):
-            # Keep the damaged file for the user instead of silently overwriting it on the next save
-            try:
-                os.replace(MAPPINGS_FILE, f"{MAPPINGS_FILE}.corrupt-{datetime.now():%Y%m%d-%H%M%S}")
-            except OSError:
-                pass
-            return {}
+        data = read_json(MAPPINGS_FILE)
         return data if isinstance(data, dict) else {}
 
 
-def _write_store(data: dict) -> bool:
-    """Atomic write: a crash mid-write never leaves a truncated mappings file."""
-    with _STORE_LOCK:
-        try:
-            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(MAPPINGS_FILE), suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-            os.replace(tmp, MAPPINGS_FILE)
-            return True
-        except OSError:
-            return False
+def _load_store() -> dict:
+    """Stored entries, or {} when the folder is read-only or the file is locked (never followed by a save of {})."""
+    try:
+        return _read_store()
+    except OSError:
+        return {}
 
 
 def _chapter(value) -> Optional[int]:
@@ -140,7 +124,7 @@ def _clean_entry(raw) -> Optional[dict]:
 
 
 def get_mapping(anime_id: int) -> Optional[dict]:
-    entry = _clean_entry(_read_store().get(f"anime:{anime_id}"))
+    entry = _clean_entry(_load_store().get(f"anime:{anime_id}"))
     return entry if entry and _is_fresh(entry) else None
 
 
@@ -151,12 +135,15 @@ def save_mapping(anime_id: int, mapping: dict, overwrite_lock: bool = False) -> 
         return False
     key = f"anime:{int(anime_id)}"
     with _STORE_LOCK:
-        store = _read_store()
+        try:
+            store = _read_store()
+        except OSError:
+            return False
         current = _clean_entry(store.get(key))
         if current and current["confidence"] == "high" and not overwrite_lock:
             return False
         store[key] = entry
-        return _write_store(store)
+        return write_json(MAPPINGS_FILE, store)
 
 
 def lock_mapping(anime_id: int, title: str, first_chapter, last_chapter, sources=None) -> bool:
@@ -169,17 +156,17 @@ def lock_mapping(anime_id: int, title: str, first_chapter, last_chapter, sources
 
 def unlock_mapping(key: str) -> bool:
     with _STORE_LOCK:
-        store = _read_store()
+        store = _load_store()  # empty when unreadable: the key is then "not found" and nothing is written
         if key not in store:
             return False
         del store[key]
-        return _write_store(store)
+        return write_json(MAPPINGS_FILE, store)
 
 
 def locked_mappings() -> dict:
     """All user-verified entries, keyed 'anime:<id>'."""
     out = {}
-    for key, raw in _read_store().items():
+    for key, raw in _load_store().items():
         entry = _clean_entry(raw) if KEY_PATTERN.match(str(key)) else None
         if entry and entry["confidence"] == "high":
             out[key] = entry
@@ -212,7 +199,10 @@ def import_locked(data: bytes | str, max_entries: int = 500) -> tuple[int, list[
         return 0, [f"Too many entries ({len(parsed)} > {max_entries})."]
     problems, imported = [], 0
     with _STORE_LOCK:
-        store = _read_store()
+        try:
+            store = _read_store()
+        except OSError:
+            return 0, ["Could not read the mappings file. Try again."]
         for key, raw in parsed.items():
             entry = _clean_entry(raw) if KEY_PATTERN.match(str(key)) else None
             if entry is None:
@@ -221,7 +211,7 @@ def import_locked(data: bytes | str, max_entries: int = 500) -> tuple[int, list[
             store[key] = {**entry, "confidence": "high", "note": "Imported as user verified.",
                           "cached_at": date.today().isoformat()}
             imported += 1
-        if imported and not _write_store(store):
+        if imported and not write_json(MAPPINGS_FILE, store):
             return 0, ["Could not write the mappings file."]
     return imported, problems
 
@@ -255,7 +245,6 @@ Return ONLY the JSON block inside ```json and ``` code fence.
         "aliases": [*aliases, entry.title],
         "search_query": f"{entry.title} anime manga chapters adapted",
         "temperature": 0.1,
-        "require_sources": True,  # no sources -> nothing to quote -> no LLM call
     })
     meta = res.get("grounding_metadata") or {}
     out = {"search_status": meta.get("search_status", ""), "model": meta.get("model", ""), "guard": meta.get("guard", ""),
@@ -265,8 +254,9 @@ Return ONLY the JSON block inside ```json and ``` code fence.
         return out
     data = extract_json_block(res["text"])
     results = res.get("results") or []
+    claims = data.get("evidence") if isinstance(data.get("evidence"), dict) else {}
     for field in ("first_chapter", "last_chapter"):
-        proof = check_evidence(_chapter(data.get(field)), (data.get("evidence") or {}).get(field), results)
+        proof = check_evidence(_chapter(data.get(field)), claims.get(field), results)
         if proof:
             out[field] = _chapter(data.get(field))
             out["evidence"][field] = proof
@@ -317,21 +307,38 @@ def _fandom_mapping(titles: list[str], entry: AnimeEntry, episode: Optional[int]
     return mapping if mapping["last_chapter"] is not None else None
 
 
-def _entry_mapping(series_name: str, entry: AnimeEntry, aliases: list[str], last_episode: Optional[int] = None,
+def _with_stored(found: dict, stored: Optional[dict]) -> dict:
+    """Fill a fresh lookup with what the store already knew; a number the user locked always wins."""
+    if not stored:
+        return found
+    merged = {**found, "evidence": dict(found.get("evidence") or {})}
+    for field in ("first_chapter", "last_chapter"):
+        if stored[field] is not None and (stored["confidence"] == "high" or merged[field] is None):
+            merged[field] = stored[field]
+            merged["evidence"].pop(field, None)
+            if field in stored["evidence"]:
+                merged["evidence"][field] = stored["evidence"][field]
+    if merged["first_chapter"] and merged["last_chapter"] and merged["first_chapter"] > merged["last_chapter"]:
+        return stored if stored["confidence"] == "high" else found  # they contradict: the user's lock, else the fresh one
+    return merged
+
+
+def _entry_mapping(series_name: str, entry: AnimeEntry, aliases: list[str], needed: str, last_episode: Optional[int] = None,
                    bound: Optional[int] = None) -> dict:
     """
-    Mapping for one anime entry: the store first (user-locked or cached), then the fan wiki's page for the
-    entry's last episode (`last_episode`, absolute numbering), then the LLM over a web search.
+    Mapping for one anime entry: the store first (user-locked or cached) if it has the `needed` field, then the fan
+    wiki's page for the entry's last episode (`last_episode`, absolute numbering), then the LLM over a web search.
     """
     cached = get_mapping(entry.anime_id)
     if cached:
         cached = {**cached, "search_status": "cached", "model": "", "blocked": 0, "llm_calls": 0}
         if cached["note"] != "User verified.":  # web-cached and imported numbers are re-checked against today's facts
             cached = _apply_bound(cached, bound)
-        if cached["first_chapter"] is not None or cached["last_chapter"] is not None:
+        if cached[needed] is not None:
             return cached
     wiki = _fandom_mapping([series_name, *aliases], entry, last_episode, bound)
     if wiki:
+        wiki = _with_stored(wiki, cached)
         if entry.status == "FINISHED":
             save_mapping(entry.anime_id, wiki)
         return wiki
@@ -339,6 +346,7 @@ def _entry_mapping(series_name: str, entry: AnimeEntry, aliases: list[str], last
     verified = found["first_chapter"] is not None or found["last_chapter"] is not None
     found["confidence"] = "low" if verified else "unknown"
     found["title"] = entry.title
+    found = _with_stored(found, cached)
     if verified and entry.status == "FINISHED":  # an airing season's numbers change weekly: not cached
         save_mapping(entry.anime_id, found)
     return found
@@ -346,28 +354,30 @@ def _entry_mapping(series_name: str, entry: AnimeEntry, aliases: list[str], last
 
 # ── Agent ────────────────────────────────────────────────────────────────────
 
-def _episode_offset(aired: list[AnimeEntry], target: AnimeEntry) -> int:
+def _earlier_entries(aired: list[AnimeEntry], target: AnimeEntry) -> list[AnimeEntry]:
     """
-    Episodes before `target` in fan-wiki (absolute) numbering: the episodes of its own continuity's earlier entries
-    of the same kind (TV or ONA; movies are walked through but not counted), following AniList PREQUEL links.
-    A reboot such as Fullmetal Alchemist: Brotherhood has no prequel, so its numbering starts at 0.
-    Without relation data (old responses), falls back to all earlier entries of the same kind.
+    The entries of `target`'s own continuity that come before it, oldest first, following AniList PREQUEL links.
+    A reboot such as Fullmetal Alchemist: Brotherhood has no prequel, so nothing comes before it.
+    Where the chain cannot be followed (relations not read, or the prequel is an OVA or special we do not list),
+    everything that started before that point counts.
     """
-    family = ("ONA",) if target.format == "ONA" else ("TV", "TV_SHORT")
-    if not any(e.prequel_ids for e in aired):
-        return sum(e.episodes or 0 for e in aired if e.start < target.start and e.format in family)
-    by_id = {e.anime_id: e for e in aired}
-    seen, stack, total = {target.anime_id}, list(target.prequel_ids), 0
+    seen, stack = {target.anime_id}, [target]
     while stack:
-        anime_id = stack.pop()
-        entry = by_id.get(anime_id)
-        if entry is None or anime_id in seen:
-            continue
-        seen.add(anime_id)
-        if entry.format in family:
-            total += entry.episodes or 0
-        stack.extend(entry.prequel_ids)
-    return total
+        entry = stack.pop()
+        links = [e for e in aired if e.anime_id in (entry.prequel_ids or [])]
+        if not links and entry.prequel_ids != []:
+            links = [e for e in aired if e.start < entry.start]
+        for e in links:
+            if e.anime_id not in seen:
+                seen.add(e.anime_id)
+                stack.append(e)
+    return [e for e in aired if e.anime_id in seen and e.anime_id != target.anime_id]
+
+
+def _episode_offset(aired: list[AnimeEntry], target: AnimeEntry) -> int:
+    """Episodes before `target` in fan-wiki (absolute) numbering: earlier entries of the same kind (TV or ONA, no movies)."""
+    family = ("ONA",) if target.format == "ONA" else ("TV", "TV_SHORT")
+    return sum(e.episodes or 0 for e in _earlier_entries(aired, target) if e.format in family)
 
 
 def _plausible_max(aired: list[AnimeEntry], entry: AnimeEntry, manga_chapters: Optional[int]) -> int:
@@ -392,7 +402,7 @@ def run(
     """Main entry point. Determines the safe manga chapter to resume from, based on the user's anime progress."""
     try:
         all_entries = anime_entries or []
-        aired = [e for e in all_entries if e.aired]
+        aired = sorted((e for e in all_entries if e.aired), key=lambda e: e.start)
         upcoming = [e.title for e in all_entries if e.status == "NOT_YET_RELEASED"]
         aliases = aliases or []
 
@@ -410,18 +420,29 @@ def run(
         episodes_aired = sum(e.episodes or 0 for e in aired if e.format != "MOVIE") or None
         watched = [e for e in aired if e.watched]
 
+        # The furthest entry: a series still airing is further along than a film or recap that started after it
+        target = max(watched or aired, key=lambda e: (e.status == "RELEASING" and e.format != "MOVIE", e.start))
         if watched:
-            basis, target = "your_anime_progress", watched[-1]
-            finished = target.finished_watching or (
-                target.status == "RELEASING" and target.episodes is not None and target.user_progress >= target.episodes)
+            basis = "your_anime_progress"
+            finished = target.finished_watching
             summary = "You watched: " + ", ".join(_progress_label(e) for e in watched)
         else:
-            basis, target, finished = "whole_anime", aired[-1], True
+            basis, finished = "whole_anime", True
             summary = ("No anime progress for this series on your AniList"
                        + (f" ({anime_list_error})" if anime_list_error else "")
                        + ", so this assumes you watched everything aired.")
 
         mappings, used = [], []
+
+        def lookup(entry: AnimeEntry, needed: str) -> dict:
+            last_ep = (_episode_offset(aired, entry) + entry.episodes
+                       if needed == "last_chapter" and entry.episodes and entry.format != "MOVIE" else None)
+            m = _entry_mapping(series_name, entry, aliases, needed, last_ep, _plausible_max(aired, entry, manga_chapters))
+            mappings.append(m)
+            used.append({"anime_id": entry.anime_id, "title": entry.title, "first_chapter": m["first_chapter"],
+                         "last_chapter": m["last_chapter"], "needed": needed})
+            return m
+
         offset = _episode_offset(aired, target)
         exact, mapped_title, caveat = None, target.title, ""
         if not finished and target.user_progress > 0 and target.format != "MOVIE":
@@ -432,52 +453,33 @@ def run(
             mappings.append(exact)
             chapter_eq = exact["last_chapter"]
             resume = chapter_eq + 1
-            finished_note = f"Episode {target.user_progress} of {target.title} reaches chapter {chapter_eq}"
         else:
-            finished_note = ""
             # Movies have no "Episode N" wiki page: they go straight to the store / web search
-            last_episode = offset + target.episodes if finished and target.episodes and target.format != "MOVIE" else None
-            m = _entry_mapping(series_name, target, aliases, last_episode, _plausible_max(aired, target, manga_chapters))
-            mappings.append(m)
-            used.append({"anime_id": target.anime_id, "title": target.title, "first_chapter": m["first_chapter"],
-                         "last_chapter": m["last_chapter"], "confidence": m["confidence"],
-                         "needed": "last_chapter" if finished else "first_chapter"})
+            m = lookup(target, "last_chapter" if finished else "first_chapter")
 
             if finished:
                 chapter_eq = m["last_chapter"]
                 resume = chapter_eq + 1 if chapter_eq else None
-                earlier = [e for e in watched if e.format != "MOVIE" and e.finished_watching and e.start < target.start]
+                earlier = [e for e in aired if e.format != "MOVIE" and e.start < target.start
+                           and (e.finished_watching or not watched)]
                 if resume is None and target.format == "MOVIE" and earlier:
-                    # Unmapped movie: fall back to the last series season the user finished (safe, may re-read)
+                    # Unmapped movie: fall back to the last season finished (or aired, if nothing is tracked); may re-read
                     prev = earlier[-1]
-                    pm = _entry_mapping(series_name, prev, aliases,
-                                        _episode_offset(aired, prev) + prev.episodes if prev.episodes else None,
-                                        _plausible_max(aired, prev, manga_chapters))
-                    mappings.append(pm)
-                    used.append({"anime_id": prev.anime_id, "title": prev.title,
-                                 "first_chapter": pm["first_chapter"], "last_chapter": pm["last_chapter"],
-                                 "confidence": pm["confidence"], "needed": "last_chapter"})
+                    pm = lookup(prev, "last_chapter")
                     if pm["last_chapter"]:
                         chapter_eq, resume, mapped_title = pm["last_chapter"], pm["last_chapter"] + 1, prev.title
                         caveat = (f" No source maps the movie {target.title}, so this is based on {prev.title};"
                                   " the movie may already cover the next chapters.")
             else:
                 resume = m["first_chapter"]
-                previous = [e for e in aired if e.start < target.start and e.format != "MOVIE"]
+                previous = [e for e in _earlier_entries(aired, target) if e.format != "MOVIE"]
                 if resume is None and previous:  # derive from where the previous entry ends
                     prev = previous[-1]
-                    pm = _entry_mapping(series_name, prev, aliases,
-                                        _episode_offset(aired, prev) + prev.episodes if prev.episodes else None,
-                                        _plausible_max(aired, prev, manga_chapters))
-                    mappings.append(pm)
-                    used.append({"anime_id": prev.anime_id, "title": prev.title,
-                                 "first_chapter": pm["first_chapter"], "last_chapter": pm["last_chapter"],
-                                 "confidence": pm["confidence"], "needed": "last_chapter"})
+                    pm = lookup(prev, "last_chapter")
                     if pm["last_chapter"]:
                         resume = pm["last_chapter"] + 1
                 elif resume is None and not previous:
                     resume = 1  # partway through the first adaptation: nothing to skip
-                chapter_eq = resume - 1 if resume else None
 
         relevant = [x for x in mappings if x["confidence"] != "unknown"] or mappings
         confidence = "unknown" if resume is None else min((x["confidence"] for x in relevant), key=_RANK.get)
@@ -488,14 +490,17 @@ def run(
             note = (f"No source states which manga chapter {target.title} "
                     f"{'ends at' if finished else 'starts at'}, so the resume point is unknown. "
                     "If you know it, enter it with Verify & Lock.")
+        elif manga_chapters and resume > manga_chapters:
+            note = f"{mapped_title} reaches the manga's last chapter ({manga_chapters}), so there is nothing left to read.{caveat}"
         elif exact:
-            note = f"{finished_note}, so resume at chapter {resume}."
+            reached = f"reaches chapter {chapter_eq}" if chapter_eq else "adapts only part of chapter 1"
+            note = f"Episode {target.user_progress} of {target.title} {reached}, so resume at chapter {resume}."
         elif finished:
             note = f"{mapped_title} adapts up to chapter {chapter_eq}, so resume at chapter {resume}.{caveat}"
         else:
             note = (f"You're partway through {target.title}, whose material starts at chapter {resume}. "
                     "Resuming there skips nothing (you'll re-read some of what you watched).")
-        later = [e.title for e in aired if e.start > target.start and e.format in ("TV", "TV_SHORT")]
+        later = [e.title for e in aired if e.start > target.start and e.format in ("TV", "TV_SHORT") and not e.watched]
         if later and basis == "your_anime_progress":
             note += f" Not watched yet: {', '.join(later)}."
         if upcoming:
@@ -513,7 +518,6 @@ def run(
             series=series_name,
             anime_status=anime_status,
             anime_episodes_aired=episodes_aired,
-            manga_chapter_equivalent=chapter_eq,
             safe_resume_chapter=resume,
             confidence=confidence,
             note=note,
@@ -537,6 +541,6 @@ def run(
             series=series_name,
             anime_status="UNKNOWN",
             confidence="unknown",
-            note=normalized_err["message"],
-            message=normalized_err["message"],
+            note=normalized_err,
+            message=normalized_err,
         )

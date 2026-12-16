@@ -466,12 +466,12 @@ class SearchAndModelTest(unittest.TestCase):
         import httpx
         req = httpx.Request("POST", "https://api.groq.com")
         e = groq.RateLimitError("limit", response=httpx.Response(429, request=req), body=None)
-        self.assertIn("429", errors.normalize_error(e, "Tracker")["message"])
-        self.assertIn("GROQ_API_KEY", errors.normalize_error(mcp_server.ConfigError("GROQ_API_KEY is not set."), "T")["message"])
+        self.assertIn("429", errors.normalize_error(e, "Tracker"))
+        self.assertIn("GROQ_API_KEY", errors.normalize_error(mcp_server.ConfigError("GROQ_API_KEY is not set."), "T"))
 
 
 class SecurityTest(Base):
-    """Regression tests for the 2026-11-30 security review (browser tests + consultant findings)."""
+    """Hostile files, web results and input must never reach the UI, the prompt or the saved data."""
 
     def test_import_survives_hostile_files(self):
         bad = {
@@ -585,7 +585,7 @@ class SecurityTest(Base):
 
         def complete(messages, temperature):
             captured["prompt"] = messages[-1]["content"]
-            return {"text": "{}", "finish_reason": "stop", "model": "m", "skipped_models": []}
+            return {"text": "{}", "finish_reason": "stop", "model": "m"}
         with mock.patch.object(mcp_server, "_live_web_search", return_value=hits), \
                 mock.patch.object(mcp_server, "_injection_score", return_value=0.0), \
                 mock.patch.object(mcp_server, "_complete", side_effect=complete):
@@ -625,12 +625,15 @@ class SecurityTest(Base):
 
     def test_reboot_episode_numbering_follows_prequels(self):
         from schemas import AnimeEntry
-        old = AnimeEntry(anime_id=121, title="FMA", format="TV", status="FINISHED", episodes=51, start=(2003, 1, 1))
-        new = AnimeEntry(anime_id=5114, title="FMA Brotherhood", format="TV", status="FINISHED", episodes=64, start=(2009, 1, 1))
-        s1 = AnimeEntry(anime_id=1, title="S1", format="TV", status="FINISHED", episodes=24, start=(2020, 1, 1))
+        old = AnimeEntry(anime_id=121, title="FMA", format="TV", status="FINISHED", episodes=51, start=(2003, 1, 1), prequel_ids=[])
+        new = AnimeEntry(anime_id=5114, title="FMA Brotherhood", format="TV", status="FINISHED", episodes=64, start=(2009, 1, 1), prequel_ids=[])
+        s1 = AnimeEntry(anime_id=1, title="S1", format="TV", status="FINISHED", episodes=24, start=(2020, 1, 1), prequel_ids=[])
         mv = AnimeEntry(anime_id=2, title="Movie", format="MOVIE", status="FINISHED", episodes=1, start=(2021, 1, 1), prequel_ids=[1])
         s2 = AnimeEntry(anime_id=3, title="S2", format="TV", status="FINISHED", episodes=23, start=(2023, 1, 1), prequel_ids=[2])
         self.assertEqual(tracker_agent._episode_offset([old, new, s1, mv, s2], new), 0)  # reboot: no prequel
+        self.assertEqual(tracker_agent._episode_offset([old, new], new), 0)  # also when no entry has one
+        new.prequel_ids = None
+        self.assertEqual(tracker_agent._episode_offset([old, new], new), 51)  # relations unknown: start dates decide
         self.assertEqual(tracker_agent._episode_offset([old, new, s1, mv, s2], s2), 24)  # walks through the movie
 
     def test_input_and_error_hygiene(self):
@@ -642,12 +645,201 @@ class SecurityTest(Base):
         import httpx
         e = groq.BadRequestError("Authorization: Bearer gsk_CANARY1234567", body=None,
                                  response=httpx.Response(400, request=httpx.Request("POST", "https://x")))
-        self.assertNotIn("CANARY", errors.normalize_error(e, "T")["message"])
+        self.assertNotIn("CANARY", errors.normalize_error(e, "T"))
         import time as _time
         start = _time.time()
         with self.assertRaises(ValueError):
             mcp_server.extract_json_block("{" * 20000)
         self.assertLess(_time.time() - start, 1.0)
+
+
+class AdaptationEdgeCaseTest(Base):
+    """Reboots, movies, partial locks, outages and odd model output."""
+
+    @staticmethod
+    def tv(anime_id, title, episodes, year, **kw):
+        from schemas import AnimeEntry
+        return AnimeEntry(anime_id=anime_id, title=title, format=kw.pop("format", "TV"), status="FINISHED",
+                          episodes=episodes, start=(year, 1, 1), **kw)
+
+    @staticmethod
+    def only(anime_id, last):
+        """An LLM step that can map a single entry's last chapter and nothing else."""
+        def llm(series, entry, aliases):
+            hit = entry.anime_id == anime_id
+            return {"search_status": "ok", "model": "m", "guard": "on", "blocked": 0, "llm_calls": 1, "first_chapter": None,
+                    "last_chapter": last if hit else None, "evidence": {}, "sources": [], "note": ""}
+        return mock.patch.object(tracker_agent, "_llm_entry_mapping", llm)
+
+    def test_partly_watched_reboot_ignores_the_older_series(self):
+        old = self.tv(121, "Alchemist", 51, 2003)
+        new = self.tv(5114, "Alchemist Brotherhood", 64, 2009, user_status="CURRENT", user_progress=5, prequel_ids=[])
+        movie = self.tv(9, "Alchemist Movie", 1, 2011, format="MOVIE", prequel_ids=[5114])
+        with self.only(121, 60):
+            self.assertEqual(tracker_agent.run("Alchemist", [old, new, movie]).safe_resume_chapter, 1)  # not 61
+            new.prequel_ids = [121]  # a real sequel does continue after the older series
+            self.assertEqual(tracker_agent.run("Alchemist", [old, new, movie]).safe_resume_chapter, 61)
+        new.prequel_ids = [777]  # the prequel is something we do not list: fall back to start dates
+        self.assertEqual(tracker_agent._episode_offset([old, new], new), 51)
+
+    def test_nothing_watched_and_newest_entry_is_an_unmapped_movie(self):
+        entries = [self.tv(1, "Season", 12, 2020), self.tv(2, "Movie", 1, 2021, format="MOVIE")]
+        with self.only(1, 60):
+            a = tracker_agent.run("Show", entries)
+        self.assertEqual((a.basis, a.safe_resume_chapter), ("whole_anime", 61))
+
+    def test_lock_without_the_needed_number_does_not_hide_the_wiki(self):
+        tracker_agent.lock_mapping(S1, "S1", 2, None)
+        page = {"chapter": 60, "url": "https://f.example/wiki/Episode_28", "quote": "Episode 28: manga = 60"}
+        with mock.patch.object(mcp_server, "fandom_episode_chapters", return_value=page):
+            a = coordinator.run(USER, "Frieren").report.adaptation
+        self.assertEqual((a.safe_resume_chapter, a.confidence), (61, "low"))
+        self.assertEqual(a.entries_used[0]["first_chapter"], 2)  # the user's own number is kept
+        self.assertEqual(self.store()[f"anime:{S1}"]["last_chapter"], None)  # and the lock is not rewritten
+
+    def test_airing_series_outranks_a_later_film(self):
+        series = self.tv(21, "Long Runner", 1150, 1999, user_status="CURRENT", user_progress=1100)
+        series.status = "RELEASING"
+        film = self.tv(22, "Film", 1, 2022, format="MOVIE", user_status="COMPLETED", user_progress=1)
+        page = {"chapter": 1080, "url": "https://f.example/w", "quote": "q"}
+        with mock.patch.object(mcp_server, "fandom_episode_chapters", side_effect=lambda t, ep: page if ep == 1100 else None):
+            self.assertEqual(tracker_agent.run("Long Runner", [series, film]).safe_resume_chapter, 1081)
+
+    def test_anime_that_covers_the_whole_manga_leaves_nothing_to_read(self):
+        done = self.tv(3, "Done", 64, 2009, user_status="COMPLETED", user_progress=64)
+        with self.only(3, 108):
+            a = tracker_agent.run("Done", [done], manga_chapters=108)
+        self.assertIn("nothing left to read", a.note)
+        self.assertEqual(recommendation_agent.run("Done", 0, a.safe_resume_chapter, total_chapters=108).reading_priority, "up_to_date")
+
+    def test_manga_length_is_known_for_titles_not_in_the_list(self):
+        from agents import progress_agent
+
+        def not_listed(name, payload):
+            if "mediaId" in payload["variables"]:
+                return {"status_code": 404, "data": {"errors": [{"message": "Not Found."}], "data": {"MediaList": None}}}
+            return fake_run_tool(name, payload)
+        with mock.patch.object(mcp_server, "run_tool", not_listed):
+            p = progress_agent.run(USER, "Oshi no Ko")
+        self.assertEqual((p.status, p.total_chapters, p.manga_status), ("NOT_IN_LIST", 166, "FINISHED"))
+
+    def test_read_only_folder_does_not_break_the_sidebar(self):
+        with open(tracker_agent.SEED_FILE, "w", encoding="utf-8") as f:
+            f.write("{}")
+        with mock.patch.object(tracker_agent.shutil, "copyfile", side_effect=PermissionError("read-only")):
+            self.assertEqual(tracker_agent.locked_mappings(), {})
+
+    def test_accented_names_can_be_quoted(self):
+        quote = "The Kōshien arc spans chapters 10 to 40"
+        results = [{"title": "Big Windup", "body": quote, "href": "https://example.org/a"}]
+        self.assertIsNotNone(mcp_server.check_evidence("Kōshien arc", ev(1, quote), results))
+        self.assertIsNone(mcp_server.check_evidence("Koshien finals", ev(1, quote), results))
+
+    def test_no_search_results_means_no_model_call(self):
+        empty = {"meta": {"sources": [], "search_status": "no_results"}, "results": []}
+        real_run_tool = self.patches[0].temp_original
+        with mock.patch.object(mcp_server, "_search", return_value=empty), \
+                mock.patch.object(mcp_server, "_complete", side_effect=AssertionError("LLM called")), \
+                mock.patch.object(mcp_server, "run_tool", real_run_tool):
+            r = recommendation_agent.run("Frieren", 10, 61)
+        self.assertEqual((r.agent_status, r.start_chapter, r.next_arc), ("success", 61, None))
+
+    def test_oddly_typed_evidence_is_ignored(self):
+        def odd(name, payload):
+            out = fake_run_tool(name, payload)
+            if name == "llm_search_tool":
+                out["text"] = '{"first_chapter": 1, "last_chapter": 60, "evidence": ["chapters 1 to 60"]}'
+            return out
+        with mock.patch.object(mcp_server, "run_tool", odd):
+            a = coordinator.run(USER, "Frieren").report.adaptation
+        self.assertEqual((a.agent_status, a.safe_resume_chapter), ("success", None))
+
+    def test_memory_note_works_for_the_typed_short_title(self):
+        self.assertEqual(coordinator.run(USER, "Frieren").memory_note, "")
+        self.assertIn("Chapter 10", coordinator.run(USER, "Frieren").memory_note)
+
+    def test_corrupt_memory_is_kept_aside(self):
+        with open(memory.MEMORY_FILE, "w", encoding="utf-8") as f:
+            f.write('[{"username": "someone", "series_hist')
+        memory.save_memory(USER, "X", 5)
+        self.assertTrue(any(name.startswith("memory.json.corrupt-") for name in os.listdir(self.tmp)))
+        self.assertEqual(memory.get_previous_chapters(USER, "X"), 5)
+
+    def test_store_that_cannot_be_read_is_never_overwritten(self):
+        tracker_agent.lock_mapping(1, "A", 1, 10)
+        memory.save_memory(USER, "A", 3)
+        with mock.patch("builtins.open", side_effect=PermissionError("in use")):
+            self.assertFalse(tracker_agent.lock_mapping(2, "B", 1, 20))
+            self.assertEqual(tracker_agent.import_locked('{"anime:3": {"last_chapter": 5}}')[0], 0)
+            self.assertEqual(tracker_agent.locked_mappings(), {})  # reading degrades quietly
+            memory.save_memory("other", "B", 4)
+            self.assertIsNone(memory.get_previous_chapters(USER, "A"))
+        self.assertEqual(list(tracker_agent.locked_mappings()), ["anime:1"])
+        self.assertEqual(memory.get_previous_chapters(USER, "A"), 3)
+
+    def test_prequel_chain_through_an_unlisted_special(self):
+        s1, s2, s3 = (self.tv(i, f"S{i}", 12, 2020 + i, prequel_ids=ids) for i, ids in ((1, []), (2, [999]), (3, [2])))
+        self.assertEqual(tracker_agent._episode_offset([s1, s2, s3], s3), 24)
+
+    def test_results_without_a_link_do_not_count_as_found(self):
+        hit = [{"title": "One Piece", "body": "Chapter 1150.", "href": "javascript:alert(1)"}]
+        with mock.patch.object(mcp_server, "_live_web_search", return_value=hit), \
+                mock.patch.object(mcp_server, "_wikipedia_search", return_value=[]):
+            self.assertEqual(mcp_server._search("x", "One Piece")["meta"]["search_status"], "off_target")
+
+    def test_arc_name_survives_an_outage_of_its_range_page(self):
+        def page(wiki, title):
+            if title.startswith("Chapter"):
+                return title, "{{C\n|arc = [[Test Arc]]\n}}"
+            raise RuntimeError("HTTP 503")
+        chapter_arc = self.patches[2].temp_original
+        with mock.patch.object(mcp_server, "_find_wiki", return_value="w"), mock.patch.object(mcp_server, "_wiki_page", side_effect=page):
+            arc = chapter_arc(["T"], 15)
+        self.assertEqual((arc["arc"], arc["end_chapter"]), ("Test Arc", None))
+
+    def test_temporary_wiki_outage_is_not_remembered(self):
+        def answer(status):
+            return mock.Mock(status_code=status, headers={"content-type": "application/json"},
+                             json=lambda: {"query": {"general": {"sitename": "Frieren Wiki"}}})
+        mcp_server._wiki_cache.clear()
+        with mock.patch.object(mcp_server.requests, "get", side_effect=[answer(503), answer(200)]):
+            with self.assertRaises(RuntimeError):
+                mcp_server._find_wiki(["Frieren"])
+            self.assertEqual(mcp_server._find_wiki(["Frieren"]), "frieren")
+        mcp_server._wiki_cache.clear()
+
+    def test_retired_model_falls_back_but_a_bad_request_does_not(self):
+        import groq
+        import httpx
+
+        def client(code):
+            def create(**kw):
+                if kw["model"] == "old":
+                    raise groq.BadRequestError("bad", body={"error": {"code": code}},
+                                               response=httpx.Response(400, request=httpx.Request("POST", "https://x")))
+                return mock.Mock(choices=[mock.Mock(message=mock.Mock(content="{}"), finish_reason="stop")])
+            c = mock.Mock()
+            c.chat.completions.create.side_effect = create
+            return mock.patch.object(mcp_server, "_get_groq_client", return_value=c)
+        with mock.patch.dict(os.environ, {"GROQ_MODEL": "old", "GROQ_FALLBACK_MODELS": "new"}):
+            with client("model_decommissioned"):
+                self.assertEqual(mcp_server._complete([], 0.1)["model"], "new")
+            with client("invalid_request_error"), self.assertRaises(groq.BadRequestError):
+                mcp_server._complete([], 0.1)
+
+    def test_write_json_cleans_up_temp_file_on_replace_failure(self):
+        target = os.path.join(self.tmp, "out.json")
+        with mock.patch.object(memory.os, "replace", side_effect=PermissionError("locked")):
+            self.assertFalse(memory.write_json(target, {"a": 1}))
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_unsorted_entries_still_fall_back_to_latest_earlier_season(self):
+        s1 = self.tv(1, "S1", 12, 2020, user_status="COMPLETED", user_progress=12, prequel_ids=[])
+        s2 = self.tv(2, "S2", 12, 2022, user_status="COMPLETED", user_progress=12, prequel_ids=[1])
+        film = self.tv(3, "Film", 1, 2024, format="MOVIE", user_status="COMPLETED", user_progress=1, prequel_ids=[2])
+        with self.only(2, 95):
+            a = tracker_agent.run("Show", [film, s2, s1])
+        self.assertEqual(a.safe_resume_chapter, 96)
 
 
 if __name__ == "__main__":

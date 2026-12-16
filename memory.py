@@ -26,13 +26,44 @@ def _clean_title(title: str) -> str:
     return "".join(ch for ch in unicodedata.normalize("NFKC", str(title or "")).casefold() if ch.isalnum())
 
 
-def _read_all() -> list:
-    """All user records; an unreadable or malformed file counts as empty (personalization is optional)."""
+def read_json(path: str):
+    """
+    Parsed JSON file, or None if it is missing. A file that is not valid JSON is set aside and counts as missing.
+    Raises OSError when the file cannot be read right now (e.g. locked by another program): callers must not save then,
+    or they would replace good data with an empty store.
+    """
     try:
-        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-    except (OSError, ValueError, RecursionError):  # missing, invalid JSON, invalid UTF-8, nesting bomb
-        return []
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except (ValueError, RecursionError):  # invalid JSON or UTF-8, nesting bomb
+        os.replace(path, f"{path}.corrupt-{datetime.now():%Y%m%d-%H%M%S}")
+        return None
+
+
+def write_json(path: str, data) -> bool:
+    """Atomic write: a crash mid-write never leaves a truncated file."""
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+
+
+def _read_all() -> list:
+    """All user records; a missing or malformed file counts as empty (personalization is optional)."""
+    with _LOCK:
+        raw = read_json(MEMORY_FILE)
     raw = [raw] if isinstance(raw, dict) else raw
     return [r for r in raw if isinstance(r, dict) and isinstance(r.get("username"), str)] if isinstance(raw, list) else []
 
@@ -40,9 +71,13 @@ def _read_all() -> list:
 def load_memory(username: str) -> Optional[UserMemory]:
     """
     Load memory for a specific user from memory.json.
-    Returns None if no memory exists or the file is corrupted.
+    Returns None if no memory exists or the file is corrupted or unreadable.
     """
-    for entry in _read_all():
+    try:
+        users = _read_all()
+    except OSError:
+        return None
+    for entry in users:
         if entry["username"].lower() == username.lower():
             try:
                 return UserMemory(**entry)
@@ -59,10 +94,13 @@ def save_memory(
 ) -> None:
     """
     Save or update memory for a user+series combination.
-    Merges into existing memory.json without overwriting other users/series.
+    Merges into existing memory.json without overwriting other users/series. Skipped if the file cannot be read now.
     """
     with _LOCK:
-        _save_locked(username, series, chapters_read, recommendation_given)
+        try:
+            _save_locked(username, series, chapters_read, recommendation_given)
+        except OSError:
+            pass
 
 
 def _save_locked(username: str, series: str, chapters_read: int, recommendation_given: Optional[str]) -> None:
@@ -78,7 +116,6 @@ def _save_locked(username: str, series: str, chapters_read: int, recommendation_
     if user_entry is None:
         user_entry = {
             "username": username,
-            "last_run": datetime.now().strftime("%Y-%m-%d"),
             "series_history": [],
         }
         all_users.append(user_entry)
@@ -107,14 +144,7 @@ def _save_locked(username: str, series: str, chapters_read: int, recommendation_
             "recommendation_given": recommendation_given,
         })
 
-    # Write back atomically: a crash mid-write never leaves a truncated memory.json
-    try:
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(MEMORY_FILE)), suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(all_users, f, indent=2, ensure_ascii=False)
-        os.replace(tmp, MEMORY_FILE)
-    except OSError:
-        pass
+    write_json(MEMORY_FILE, all_users)
 
 
 def get_previous_chapters(username: str, series: str) -> Optional[int]:

@@ -6,17 +6,18 @@ handles failures gracefully, and synthesizes the final MangaScopeReport.
 
 Data flow (linear, not parallel):
   1. Validate input via guardrails
-  2. Load memory for personalization context
-  3. Call Progress Agent → AniList reading status
-  4. Call Adaptation Tracker Agent → anime-to-manga chapter mapping
-  5. Call Recommendation Agent → arc/chapter recommendation
-  6. Call Community Context Agent → discussion summary
-  7. Synthesize all outputs into MangaScopeReport
-  8. Save to memory
+  2. Call Progress Agent → AniList reading status
+  3. Load memory for personalization context
+  4. Stop early if the lookup failed or the user has read the whole manga
+  5. Call Adaptation Tracker Agent → anime-to-manga chapter mapping
+  6. Call Recommendation Agent → arc/chapter recommendation
+  7. Call Community Context Agent → discussion summary (only when fetch_community is set)
+  8. Contract checks, synthesize all outputs into MangaScopeReport, save to memory and the trace file
 
 Error handling: Each agent call is wrapped in try/except. On failure, the
 Coordinator fills in a fallback output with agent_status="fallback" and a
-human-readable message. The report is NEVER missing a section.
+human-readable message; an agent that does not run gets agent_status="skipped".
+The report is never missing a section (it is None only when the input fails validation).
 """
 
 from __future__ import annotations
@@ -37,11 +38,6 @@ from guardrails import validate_and_sanitize
 from memory import save_memory, get_previous_chapters
 from agents import progress_agent, tracker_agent, recommendation_agent, community_agent
 from errors import normalize_error
-import dotenv
-
-# Load environment variables (such as GROQ_API_KEY)
-dotenv.load_dotenv(override=True)
-
 
 
 # ── Fallback Factories ───────────────────────────────────────────────────────
@@ -94,10 +90,9 @@ class CoordinatorResult:
     def __init__(self):
         self.report: Optional[MangaScopeReport] = None
         self.validation_error: str = ""
-        self.previous_chapters: Optional[int] = None
         self.memory_note: str = ""
-        self.trace: list[str] = []  # Diagnostic trace logs for evaluation and writeup
-        self.execution_trace: list[dict] = []  # Structured trace of agent/tool calls for Kaggle rubric compliance
+        self.trace: list[str] = []  # Human-readable trace, saved with the structured one
+        self.execution_trace: list[dict] = []  # Structured trace of agent/tool calls
 
 
 def _check_up_to_date(
@@ -146,15 +141,6 @@ def run(
         result.trace.append(f"[Validation] Input validation failed: {error_msg}")
         return result
 
-    # ── Step 0.5: Load memory (personalization only) ─────────────────────
-    prev_chapters = get_previous_chapters(username, series_name)
-    if prev_chapters:
-        result.previous_chapters = prev_chapters
-        result.memory_note = (
-            f"Last time you checked, you were at Chapter {prev_chapters}."
-        )
-        result.trace.append(f"[Memory] Found previous reading point for '{username}': Chapter {prev_chapters}.")
-
     # ── Step 1: Progress Agent ───────────────────────────────────────────
     step("progress", "Querying AniList...")
     try:
@@ -173,16 +159,22 @@ def run(
         })
     except Exception as e:
         norm = normalize_error(e, "Progress Agent")
-        progress = _fallback_progress(series_name, norm["message"])
-        result.trace.append(f"[Progress] Agent failed: {norm['message']}")
+        progress = _fallback_progress(series_name, norm)
+        result.trace.append(f"[Progress] Agent failed: {norm}")
         result.execution_trace.append({
             "agent": "ProgressAgent",
             "skill_used": "anilist_query",
             "input": f"username={username}, series_name={series_name}",
-            "output_summary": f"failed: {norm['message']}",
+            "output_summary": f"failed: {norm}",
             "tool_calls": ["mcp.anilist_graphql_tool"]
         })
     step("progress", f"Done — {progress.status}")
+
+    # ── Step 1.2: Load memory (personalization only), stored under AniList's title, not the typed one ──
+    prev_chapters = get_previous_chapters(username, progress.series or series_name)
+    if prev_chapters:
+        result.memory_note = f"Last time you checked, you were at Chapter {prev_chapters}."
+        result.trace.append(f"[Memory] Found previous reading point for '{username}': Chapter {prev_chapters}.")
 
     # ── Step 1.5: Programmatic Up-to-Date Verification ──────────────────
     is_caught_up, caught_up_reason = _check_up_to_date(
@@ -211,7 +203,7 @@ def run(
         step("recommendation", "Skipped — AniList lookup failed")
 
     elif is_caught_up:
-        # User is caught up: skip tracking and recommendations programmatically (Issue 1 & Gap 4)
+        # User is caught up: skip tracking and recommendations programmatically
         result.trace.append(f"[CaughtUp] Upfront caught-up trigger hit: {caught_up_reason}. Skipping tracker and LLM recommendation.")
         
         adaptation = AdaptationOutput(
@@ -278,13 +270,13 @@ def run(
             })
         except Exception as e:
             norm = normalize_error(e, "Adaptation Tracker")
-            adaptation = _fallback_adaptation(series_name, norm["message"])
-            result.trace.append(f"[Tracker] Agent failed: {norm['message']}")
+            adaptation = _fallback_adaptation(series_name, norm)
+            result.trace.append(f"[Tracker] Agent failed: {norm}")
             result.execution_trace.append({
                 "agent": "TrackerAgent",
                 "skill_used": "anime_manga_mapping",
                 "input": f"series_name={progress.series or series_name}",
-                "output_summary": f"failed: {norm['message']}",
+                "output_summary": f"failed: {norm}",
                 "tool_calls": ["mcp.llm_search_tool"]
             })
         step("tracker", f"Done — confidence: {adaptation.confidence}")
@@ -294,7 +286,7 @@ def run(
         tracker_failed = adaptation.agent_status == "fallback"
         
         if tracker_failed:
-            # Issue 1: Block recommendation agent from running with invalid bounds
+            # Block recommendation agent from running with invalid bounds
             recommendation = _fallback_recommendation("Skipped because Adaptation Tracker failed to determine chapter mapping.")
             result.trace.append("[Recommendation] Tracker failed. Skipping recommendation LLM call to prevent inconsistent outputs.")
             result.execution_trace.append({
@@ -313,7 +305,6 @@ def run(
                     chapters_read=progress.chapters_read,
                     safe_resume_chapter=adaptation.safe_resume_chapter,
                     total_chapters=progress.total_chapters,
-                    user_list_status=progress.status,
                     aliases=progress.aliases,
                 )
                 result.trace.append(
@@ -325,17 +316,19 @@ def run(
                     "skill_used": "arc_recommendation",
                     "input": f"chapters_read={progress.chapters_read}, safe_resume={adaptation.safe_resume_chapter}",
                     "output_summary": f"next_arc={recommendation.next_arc}, start_chapter={recommendation.start_chapter}",
-                    "tool_calls": ["mcp.llm_search_tool"]
+                    # the fan wiki or the caught-up check may have answered without the LLM tool
+                    "tool_calls": [] if recommendation.search_status == "fan_wiki" or recommendation.reading_priority == "up_to_date"
+                    else ["mcp.llm_search_tool"]
                 })
             except Exception as e:
                 norm = normalize_error(e, "Recommendation Agent")
-                recommendation = _fallback_recommendation(norm["message"])
-                result.trace.append(f"[Recommendation] Agent failed: {norm['message']}")
+                recommendation = _fallback_recommendation(norm)
+                result.trace.append(f"[Recommendation] Agent failed: {norm}")
                 result.execution_trace.append({
                     "agent": "RecommendationAgent",
                     "skill_used": "arc_recommendation",
                     "input": f"chapters_read={progress.chapters_read}, safe_resume={adaptation.safe_resume_chapter}",
-                    "output_summary": f"failed: {norm['message']}",
+                    "output_summary": f"failed: {norm}",
                     "tool_calls": ["mcp.llm_search_tool"]
                 })
             step("recommendation", f"Done — priority: {recommendation.reading_priority}")
@@ -355,13 +348,13 @@ def run(
             })
         except Exception as e:
             norm = normalize_error(e, "Community Context Agent")
-            community = _fallback_community(series_name, norm["message"])
-            result.trace.append(f"[Community] Agent failed: {norm['message']}")
+            community = _fallback_community(series_name, norm)
+            result.trace.append(f"[Community] Agent failed: {norm}")
             result.execution_trace.append({
                 "agent": "CommunityAgent",
                 "skill_used": "web_retrieval",
                 "input": f"series={progress.series or series_name}",
-                "output_summary": f"failed: {norm['message']}",
+                "output_summary": f"failed: {norm}",
                 "tool_calls": ["mcp.llm_search_tool"]
             })
         step("community", "Done")
@@ -382,7 +375,7 @@ def run(
         })
         step("community", "Skipped")
 
-    # ── Step 4.5: Coordinator-Level Contract Enforcement (Gap 2) ──────────
+    # ── Step 4.5: Coordinator-Level Contract Enforcement ──────────────────
     result.trace.append("[Contract] Re-validating schema constraints...")
     
     # Enforce Safe Resume bounds constraint
@@ -410,16 +403,6 @@ def run(
             " manga progress; chapters the anime covered may come first.]"
         )
 
-    # Guarantee non-null fields on error/fallbacks to protect UI (Issue 3)
-    if progress.agent_status != "success":
-        progress.message = progress.message or "Progress check skipped or failed."
-    if adaptation.agent_status != "success":
-        adaptation.message = adaptation.message or "Anime mapping skipped or failed."
-    if recommendation.agent_status != "success":
-        recommendation.message = recommendation.message or "Recommendation skipped or failed."
-    if community.agent_status != "success" and community.agent_status != "skipped":
-        community.message = community.message or "Community summary failed."
-
     result.trace.append("[Contract] Re-validation complete. Outputs are guaranteed consistent.")
 
     # ── Step 5: Synthesize report ────────────────────────────────────────
@@ -446,7 +429,7 @@ def run(
     except Exception:
         pass  # Memory save failure is non-critical
 
-    # ── Step 7: Save Trace Log to Project Workspace (Gap 5) ───────────────
+    # ── Step 7: Save Trace Log to Project Workspace ───────────────────────
     try:
         trace_file = os.environ.get("MANGASCOPE_TRACE_FILE") or os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "mangascope_trace.json"

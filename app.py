@@ -24,11 +24,6 @@ def esc(val) -> str:
     return html.escape(str(val))
 
 
-def safe_url(url) -> str:
-    """Only plain http(s) URLs with a simple host are rendered as links; javascript:, data:, userinfo etc. are dropped."""
-    return safe_href(url)
-
-
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!|<>~])")
 
 
@@ -38,7 +33,7 @@ def md_escape(text) -> str:
 
 
 def link(url) -> str:
-    url = safe_url(url)
+    url = safe_href(url)  # javascript:, data:, userinfo etc. are dropped
     if not url:
         return ""
     host = url.split("/")[2]
@@ -140,7 +135,6 @@ st.markdown("""
         font-size: 1.15rem;
     }
     .result-card .card-value {
-        font-size: 1.6rem;
         font-weight: 700;
         color: #667eea;
     }
@@ -301,10 +295,12 @@ with st.sidebar:
         title = m["title"] if len(m["title"]) <= 60 else m["title"][:57] + "..."
         st.text(f"{title}\nchapters {m['first_chapter'] or '?'} – {m['last_chapter'] or '?'}")
         if st.button("Unlock", key=f"unlock_{key}"):
-            tracker_agent.unlock_mapping(key)
-            if st.session_state.get("report"):
-                st.session_state.flash = "Unlocked. The results below still use the old number until you run again."
-            st.rerun()
+            if not tracker_agent.unlock_mapping(key):
+                st.error("Could not change the mappings file. Try again.")
+            else:
+                if st.session_state.get("report"):
+                    st.session_state.flash = "Unlocked. The results below still use the old number until you run again."
+                st.rerun()
     st.download_button("⬇️ Export (JSON)", data=tracker_agent.export_locked(), file_name="mangascope_mappings.json",
                        mime="application/json", disabled=not locked, use_container_width=True)
     upload = st.file_uploader("⬆️ Import mappings", type=["json"], help="A file exported from MangaScope.")
@@ -328,7 +324,7 @@ with col1:
         max_chars=50,
         placeholder="your AniList username",
         help="Letters, numbers, underscores and hyphens. MangaScope reads your AniList manga and anime lists "
-             "(no login). After a run it is kept in this page's URL (?user=...), so a bookmark remembers it.",
+             "(no login). After a successful lookup it is kept in this page's URL (?user=...), so a bookmark remembers it.",
     )
 with col2:
     series_name = st.text_input(
@@ -488,7 +484,8 @@ if st.session_state.report:
             episodes_html = f'<div class="stat-pill">Episodes Aired: <strong>{int(a.anime_episodes_aired)}</strong></div>'
 
         resume_html = ""
-        if a.safe_resume_chapter is not None:
+        total = report.progress.total_chapters
+        if a.safe_resume_chapter is not None and not (total and a.safe_resume_chapter > total):  # beyond the end: nothing to resume
             resume_html = f'<div class="stat-pill">Safe Resume: <strong>Chapter {int(a.safe_resume_chapter)}</strong></div>'
         watched_html = f'<div class="card-note">📺 {esc(a.watched)}</div>' if a.watched else ""
         note = f"{a.note} [{DISCLAIMER}]" if a.confidence == "low" else a.note
@@ -624,19 +621,6 @@ if st.session_state.report:
                     from agents import community_agent
                     comm_res = community_agent.run(report.series, report.progress.aliases)
                     st.session_state.report.community_context = comm_res
-
-                    # Update memory.json with final state (only for titles in the user's list)
-                    if report.progress.status != "NOT_IN_LIST":
-                        try:
-                            from memory import save_memory
-                            save_memory(
-                                username=report.username,
-                                series=report.series,
-                                chapters_read=report.progress.chapters_read,
-                                recommendation_given=report.recommendation.next_arc,
-                            )
-                        except Exception:
-                            pass
                     st.rerun()
     elif report.community_context.agent_status != "skipped":
         st.markdown(f"""

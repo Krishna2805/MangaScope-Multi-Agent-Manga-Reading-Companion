@@ -1,21 +1,24 @@
 # Local Environment Variables
 .env
+.env.*
+!.env.example
 
 # Diagnostic / Execution Logs
 mangascope_trace.json
 
-# Project Reports & Writeups (Excluded from GitHub)
-# Ignore all markdown files by default for privacy
+# Markdown files other than README.md are local notes
 *.md
 # Do not ignore README.md
 !README.md
 # Local developer notes & scratch files
 *.local.md
 .*.local.md
-memory.json
+
+# Reading history (the * also covers a damaged copy that was set aside)
+memory.json*
 
 # Runtime mapping cache (created from agents/verified_mappings.example.json on first run)
-agents/verified_mappings.json
+agents/verified_mappings.json*
 
 # Python cache / builds
 __pycache__/

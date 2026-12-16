@@ -5,25 +5,19 @@ Recommends what arcs/chapters to read next based on the user's progress
 and the safe resume chapter from the Tracker Agent.
 
 CRITICAL CONSTRAINT: `start_chapter` in the output can NEVER be lower than
-`safe_resume_chapter` / `chapters_read + 1`. This constraint is enforced
-both in the prompt and programmatically in Python as a guarantee.
+`safe_resume_chapter` / `chapters_read + 1`. Python sets it; the model never does.
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Optional
-import dotenv
+
 from mcp_tools import mcp_server
 from mcp_tools.mcp_server import check_evidence, clean_text, extract_json_block, to_int
 
 from schemas import RecommendationOutput
 from errors import normalize_error
-
-# Load environment variables on startup for standalone execution support
-dotenv.load_dotenv(override=True)
-
-
-from datetime import datetime
 
 
 def _describe(target_chapter: int, arc: Optional[str], end: Optional[int], source: str) -> str:
@@ -87,7 +81,7 @@ Return ONLY the JSON block inside ```json and ``` code fence.
     results = res.get("results") or []
 
     try:
-        data = extract_json_block(res["text"])
+        data = extract_json_block(res["text"]) if res.get("text") else {}  # "": no search results, so no LLM call
     except Exception as e:
         raise ValueError(f"Could not parse LLM recommendation response: {e}")
 
@@ -153,46 +147,27 @@ def run(
     safe_resume_chapter: int | None,
     *,
     total_chapters: Optional[int] = None,
-    user_list_status: Optional[str] = None,
     aliases: list[str] | None = None,
 ) -> RecommendationOutput:
     """
     Main entry point. Recommends what to read next.
     """
     try:
-        # Upfront Caught-up / Up-to-date checking
-        # Case A: User completed the series on AniList
-        # Case B: User has read up to or past total chapters (if total chapters is known)
-        is_caught_up = False
-        caught_up_reason = ""
-
-        if user_list_status == "COMPLETED":
-            is_caught_up = True
-            caught_up_reason = "You have marked this series as completed on AniList."
-        elif total_chapters is not None and total_chapters > 0 and chapters_read >= total_chapters:
-            is_caught_up = True
-            caught_up_reason = f"You have read all {total_chapters} chapters of this series."
-        elif total_chapters is not None and total_chapters > 0 and safe_resume_chapter is not None and safe_resume_chapter > total_chapters:
-            is_caught_up = True
-            caught_up_reason = f"The anime adaptation (resuming at Chapter {safe_resume_chapter}) has already covered the entire manga (which has {total_chapters} chapters)."
-
-        if is_caught_up:
+        # The coordinator already stopped for a manga that was read to the end; here the anime itself may reach the end
+        if total_chapters and safe_resume_chapter and safe_resume_chapter > total_chapters:
             return RecommendationOutput(
                 agent_status="success",
                 next_arc=None,
                 start_chapter=None,
                 end_chapter=None,
-                description=f"Congratulations! {caught_up_reason} You are completely up-to-date.",
+                description=f"The anime already covers the entire manga ({total_chapters} chapters), so there is nothing left to read.",
                 estimated_chapters_remaining=0,
                 reading_priority="up_to_date",
                 message="You are fully caught up with this series!",
             )
 
         # 1. Determine target start chapter (at least safe_resume_chapter if available, and > chapters_read)
-        if safe_resume_chapter is not None:
-            target_chapter = max(chapters_read + 1, safe_resume_chapter)
-        else:
-            target_chapter = chapters_read + 1
+        target_chapter = max(chapters_read + 1, safe_resume_chapter or 0)
 
         # 2. The fan wiki's chapter page names the arc (no LLM); otherwise ask the web-grounded LLM
         wiki = mcp_server.fandom_chapter_arc([series_name, *(aliases or [])], target_chapter)
@@ -206,10 +181,10 @@ def run(
         return RecommendationOutput(
             agent_status="fallback",
             next_arc=None,
-            start_chapter=chapters_read + 1,
+            start_chapter=max(chapters_read + 1, safe_resume_chapter or 0),
             end_chapter=None,
-            description=normalized_err["message"],
+            description=normalized_err,
             estimated_chapters_remaining=None,
             reading_priority="unknown",
-            message=normalized_err["message"],
+            message=normalized_err,
         )

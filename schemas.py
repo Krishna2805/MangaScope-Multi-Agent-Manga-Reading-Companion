@@ -1,8 +1,8 @@
 """
 MangaScope — Output schemas for all agents and the final synthesized report.
 
-Every agent sub-output includes an `agent_status` field ("success" or "fallback").
-The Coordinator ensures this field is always present before passing to the UI.
+Every agent sub-output includes an `agent_status` field: "success", "fallback" (it failed) or
+"skipped" (the Coordinator did not run it).
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ class AnimeEntry(BaseModel):
     start: tuple[int, int, int] = (9999, 12, 31)  # (year, month, day), for ordering
     user_status: Optional[str] = None  # the user's AniList anime-list status, None if not in their list
     user_progress: int = 0  # episodes the user has watched
-    prequel_ids: list[int] = Field(default_factory=list)  # AniList PREQUEL links: the entry's own continuity
+    prequel_ids: Optional[list[int]] = None  # AniList PREQUEL links (the entry's own continuity); None = could not be read
 
     @property
     def aired(self) -> bool:
@@ -38,7 +38,7 @@ class AnimeEntry(BaseModel):
     @property
     def finished_watching(self) -> bool:
         return self.user_status in ("COMPLETED", "REPEATING") or (
-            self.status == "FINISHED" and self.episodes is not None and self.user_progress >= self.episodes
+            self.aired and self.episodes is not None and self.user_progress >= self.episodes
         )
 
 
@@ -46,11 +46,10 @@ class ProgressOutput(BaseModel):
     """Output from the Progress Agent (AniList reading status)."""
     agent_status: str = Field(default="success", description="'success' or 'fallback'")
     series: str = ""
-    status: str = ""  # CURRENT, COMPLETED, PAUSED, DROPPED, PLANNING, NOT_IN_LIST
+    status: str = ""  # CURRENT, COMPLETED, PAUSED, DROPPED, PLANNING, REPEATING, NOT_IN_LIST; errors: NOT_FOUND, USER_NOT_FOUND, API_ERROR, ERROR
     chapters_read: int = 0
     volumes_read: int = 0
     user_score: Optional[float] = None
-    anilist_id: Optional[int] = None
     manga_status: Optional[str] = None  # AniList manga status e.g. FINISHED, RELEASING
     total_chapters: Optional[int] = None  # Total chapters if finished/tracked
     aliases: list[str] = Field(default_factory=list)  # other AniList titles (romaji/english), for web search matching
@@ -65,13 +64,12 @@ class AdaptationOutput(BaseModel):
     series: str = ""
     anime_status: str = ""  # ONGOING, FINISHED, NO_ADAPTATION
     anime_episodes_aired: Optional[int] = None
-    manga_chapter_equivalent: Optional[int] = None
     safe_resume_chapter: Optional[int] = None
-    confidence: str = "unknown"  # high (user-locked), low (quoted from a web source), unknown (not verified)
+    confidence: str = "unknown"  # high (user-locked, or nothing to skip), low (fan wiki or quoted web source), unknown
     note: str = ""
     message: str = ""  # Standardised status/error message
     sources: list[str] = Field(default_factory=list)  # URLs the estimate was grounded on
-    search_status: str = ""  # ok, no_results, off_target, blocked, failed, cached ("" = not searched)
+    search_status: str = ""  # ok, no_results, off_target, blocked, failed, cached, fan_wiki ("" = not searched)
     basis: str = ""  # your_anime_progress, whole_anime, no_adaptation
     watched: str = ""  # human-readable summary of the user's anime progress
     evidence: dict[str, dict] = Field(default_factory=dict)  # field -> {"source": url, "quote": text}
@@ -90,7 +88,7 @@ class RecommendationOutput(BaseModel):
     end_chapter: Optional[int] = None
     description: str = ""
     estimated_chapters_remaining: Optional[int] = None
-    reading_priority: str = ""  # high, medium, low, up_to_date
+    reading_priority: str = ""  # high (arc named), unknown (arc not verified), up_to_date
     message: str = ""  # Standardised status/error message
     sources: list[str] = Field(default_factory=list)
     search_status: str = ""
@@ -119,8 +117,8 @@ class CommunityOutput(BaseModel):
 
 class MangaScopeReport(BaseModel):
     """
-    The complete output the Coordinator produces after running all agents.
-    The UI renders exclusively from this structure.
+    The Coordinator's report: one section per agent (run, failed or skipped).
+    The result cards are rendered from this structure.
     """
     username: str
     series: str

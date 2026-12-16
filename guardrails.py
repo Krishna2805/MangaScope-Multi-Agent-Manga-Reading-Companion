@@ -1,7 +1,7 @@
 """
 MangaScope — Input validation and sanitization.
 
-Runs before the Coordinator starts. Both fields are validated and sanitized
+The Coordinator's first step. Both fields are validated and sanitized
 so that malformed inputs never reach the GraphQL query builder or LLM prompts.
 """
 

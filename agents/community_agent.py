@@ -7,8 +7,9 @@ A summary is shown only if the model quotes at least one search result verbatim.
 
 CRITICAL: If web search does not return clear, recent discussion specific to
 the manga (e.g., specific recent chapter theories, character debates, arc reactions),
-the agent MUST return a fallback state with the exact neutral fallback string:
-"No recent community discussion found for this series."
+the agent MUST return a fallback state with the neutral string
+"No recent community discussion found for this series." (or, when the search found
+nothing about the series at all, a message naming the search status).
 
 To enforce this, we use structural self-evaluation (the model assesses discussion quality)
 combined with python-side validation of the response structure and content.
@@ -17,16 +18,13 @@ combined with python-side validation of the response structure and content.
 from __future__ import annotations
 
 import re
+from datetime import datetime
 
-import dotenv
 from mcp_tools import mcp_server
 from mcp_tools.mcp_server import check_evidence, extract_json_block
 
 from schemas import CommunityOutput
 from errors import normalize_error
-
-# Load environment variables on startup for standalone execution support
-dotenv.load_dotenv()
 
 FALLBACK_SUMMARY = "No recent community discussion found for this series."
 _STOPWORDS = {"this", "that", "with", "from", "have", "about", "their", "they", "what", "when", "will", "were",
@@ -36,8 +34,6 @@ _STOPWORDS = {"this", "that", "with", "from", "have", "about", "their", "they", 
 def _content_words(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9']{4,}", (text or "").lower()) if w not in _STOPWORDS}
 
-
-from datetime import datetime
 
 def _llm_community_discussion(series_name: str, aliases: list[str] | None = None) -> CommunityOutput:
     """
@@ -76,7 +72,6 @@ Return ONLY the JSON block inside ```json and ``` code fence.
             "aliases": aliases,
             "search_query": f"{series_name} manga reddit discussion latest chapter",
             "temperature": 0.2,
-            "require_sources": True,  # no sources -> no LLM call, nothing to summarise
         },
     )
     meta = res.get("grounding_metadata") or {}
@@ -91,6 +86,7 @@ Return ONLY the JSON block inside ```json and ``` code fence.
             message=msg,
             search_status=meta.get("search_status", ""),
             blocked=meta.get("blocked", 0),
+            screening=meta.get("guard", ""),
         )
 
     try:
@@ -101,7 +97,7 @@ Return ONLY the JSON block inside ```json and ``` code fence.
     has_discussion = data.get("has_active_discussion") is True  # the string "false" is not a yes
     summary = str(data.get("top_discussion_summary") or "").strip()
 
-    # Structural / Rule-based validation (Issue 3: Structural validation)
+    # Structural / Rule-based validation
     # 1. If LLM reported false, force fallback
     # 2. If the summary matches or resembles the fallback string, force fallback
     # 3. If summary is too generic (e.g., less than 30 chars or just says "it's popular"), force fallback
@@ -130,6 +126,7 @@ Return ONLY the JSON block inside ```json and ``` code fence.
             search_status=meta.get("search_status", ""),
             model=meta.get("model", ""),
             blocked=meta.get("blocked", 0),
+            screening=meta.get("guard", ""),
         )
 
     return CommunityOutput(
@@ -158,5 +155,5 @@ def run(series_name: str, aliases: list[str] | None = None) -> CommunityOutput:
             agent_status="fallback",
             series=series_name,
             top_discussion_summary=FALLBACK_SUMMARY,
-            message=normalized_err["message"],
+            message=normalized_err,
         )

@@ -126,7 +126,7 @@ def check_evidence(value, evidence, results: list[dict]):
                             rf"|{number}\s+(?:manga\s+)?chapters?\b",             # "the first 60 chapters"
                             _loose(quote)) is not None
     else:
-        words = re.findall(r"[a-z0-9]+", _loose(str(value)))
+        words = re.findall(r"\w+", _loose(str(value)))  # letters of any script: "Kōshien" is one word
         present = bool(words) and re.search(r"\b" + r"\W+".join(map(re.escape, words)) + r"\b", _loose(quote)) is not None
     return {"source": result.get("href", ""), "quote": quote} if present else None
 
@@ -146,7 +146,7 @@ def _wikipedia_search(query: str, max_results: int = 5) -> list[dict]:
         "https://en.wikipedia.org/w/api.php",
         params={"action": "query", "generator": "search", "gsrsearch": query, "gsrlimit": max_results,
                 "prop": "extracts", "exintro": 1, "explaintext": 1, "exchars": 1200, "format": "json"},
-        headers={"User-Agent": "MangaScope/1.2 (manga reading companion)"},
+        headers=_UA,
         timeout=10,
     )
     r.raise_for_status()
@@ -193,13 +193,15 @@ def _fandom_api(wiki: str, **params):
         return None
     r = requests.get(f"https://{wiki}.fandom.com/api.php", params={"format": "json", **params},
                      headers=_UA, timeout=10, allow_redirects=False)
+    if r.status_code == 429 or r.status_code >= 500:  # temporary: must not be remembered as "no such wiki"
+        raise RuntimeError(f"Fandom answered HTTP {r.status_code}")
     if r.status_code != 200 or not r.headers.get("content-type", "").startswith("application/json"):
         return None
     return r.json()
 
 
 def _find_wiki(titles: list[str]):
-    """The series' Fandom wiki: its site name must contain the series' short title (checked per call, not cached)."""
+    """The series' Fandom wiki: its site name must contain the series' short title. Site names are cached per process."""
     keys = {k for k in map(_title_key, titles) if len(k) >= 4}
     for slug in _wiki_slugs(titles):
         if slug not in _wiki_cache:
@@ -284,7 +286,10 @@ def fandom_chapter_arc(titles: list[str], chapter: int):
             return None
         target = re.search(r"\[\[([^\]|#\[]{1,150})", match.group(1))
         out = {"arc": arc, "url": _wiki_url(wiki, page[0]), "quote": f"{page[0]}: arc = {arc}", "end_chapter": None}
-        arc_page = _wiki_page(wiki, (target.group(1) if target else arc).strip())
+        try:
+            arc_page = _wiki_page(wiki, (target.group(1) if target else arc).strip())
+        except Exception:
+            arc_page = None  # only the arc's range is lost
         chapters = (re.search(r"^\|[ \t]*chapters?[ \t]*=[ \t]*([^\n]{1,500})", _strip_refs(arc_page[1]), re.IGNORECASE | re.MULTILINE)
                     if arc_page else None)
         if chapters:
@@ -353,7 +358,8 @@ def _search(query: str, series_name: str, aliases: list[str] | None = None) -> d
         results = [{"title": clean_text(str(r.get("title") or "")[:600])[:300],
                     "body": clean_text(str(r.get("body") or "")[:3200])[:1600],
                     "href": safe_href(r.get("href"))} for r in (results or [])[:10] if isinstance(r, dict)]
-        relevant = [r for r in results if any(k in _norm(f"{r.get('title', '')} {r.get('body', '')}") for k in keys)]
+        # A result without a usable link cannot be cited as a source
+        relevant = [r for r in results if r["href"] and any(k in _norm(f"{r.get('title', '')} {r.get('body', '')}") for k in keys)]
         if results and not relevant:
             meta["search_status"] = "off_target"
         relevant = _screen_results(relevant, meta) if relevant else []
@@ -387,6 +393,13 @@ SYSTEM_INSTRUCTION = (
 _FALLBACK_ERRORS = (groq.RateLimitError, groq.NotFoundError, groq.InternalServerError, groq.UnprocessableEntityError)
 
 
+def _is_model_error(exc: groq.APIStatusError) -> bool:
+    """Groq answers a retired model with 400 model_decommissioned and a prompt over the model's limit with 413."""
+    body = exc.body if isinstance(exc.body, dict) else {}
+    error = body.get("error") if isinstance(body.get("error"), dict) else body
+    return isinstance(exc, _FALLBACK_ERRORS) or exc.status_code == 413 or error.get("code") == "model_decommissioned"
+
+
 def _model_chain() -> list[tuple[str, int]]:
     """[(model, max_tokens)]: GROQ_MODEL first, then GROQ_FALLBACK_MODELS ("model" or "model:max_tokens")."""
     try:
@@ -405,7 +418,7 @@ def _model_chain() -> list[tuple[str, int]]:
 
 def _complete(messages: list[dict], temperature: float) -> dict:
     """Call the model chain until one returns text. Raises the last error if every model fails."""
-    last_error, skipped = None, []
+    last_error = None
     for model, max_tokens in _model_chain():
         kwargs = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
         if model.startswith("openai/gpt-oss"):
@@ -413,17 +426,17 @@ def _complete(messages: list[dict], temperature: float) -> dict:
             kwargs["reasoning_effort"] = _env("GROQ_REASONING_EFFORT", "low")
         try:
             response = _get_groq_client().chat.completions.create(**kwargs)
-        except _FALLBACK_ERRORS as exc:
+        except groq.APIStatusError as exc:
+            if not _is_model_error(exc):
+                raise
             logger.warning(f"Groq model {model} unavailable ({type(exc).__name__}); trying the next model.")
             last_error = exc
-            skipped.append(f"{model}: {type(exc).__name__}")
             continue
         choice = response.choices[0]
         text = choice.message.content or ""
         if text.strip():
-            return {"text": text, "finish_reason": choice.finish_reason, "model": model, "skipped_models": skipped}
+            return {"text": text, "finish_reason": choice.finish_reason, "model": model}
         last_error = ValueError(f"LLM returned no text (finish_reason={choice.finish_reason}); try raising GROQ_MAX_TOKENS.")
-        skipped.append(f"{model}: empty ({choice.finish_reason})")
     raise last_error or ConfigError("No Groq model configured.")
 
 
@@ -435,8 +448,8 @@ def run_tool(tool_name: str, input_payload: dict) -> dict:
     Available Tools:
     - 'anilist_graphql_tool': Query AniList's GraphQL API.
     - 'llm_search_tool': Live web search (ddgs, Wikipedia as fallback) + Groq LLM answer grounded on the results.
-      Payload: prompt, search_query, series_name, aliases (other titles that count as on-target), temperature,
-      require_sources (skip the LLM if no sources).
+      Payload: prompt, search_query, series_name, aliases (other titles that count as on-target), temperature.
+      Without a usable search result the LLM is not called and text is "".
       Returns text, grounding_metadata, finish_reason and the numbered search results (for evidence checks).
     """
     if tool_name == "anilist_graphql_tool":
@@ -471,29 +484,23 @@ def run_tool(tool_name: str, input_payload: dict) -> dict:
         search = _search(input_payload.get("search_query") or series_name, series_name, input_payload.get("aliases"))
         meta, results = search["meta"], search["results"]
 
-        if input_payload.get("require_sources") and not meta["sources"]:
+        if not meta["sources"]:  # nothing to quote: no LLM call
             return {"text": "", "grounding_metadata": meta, "finish_reason": "skipped_no_sources", "results": []}
 
-        if results:
-            snippets = [
-                # URLs stay out of the prompt (they are unscreened text and the model never needs them):
-                # evidence cites the result number and the app maps it back to the URL
-                f"[{i}] Title: {r.get('title')}\n    Text: {r.get('body')}"
-                for i, r in enumerate(results, 1)
-            ]
-            context = (f"\n\n<search_results query=\"{meta['search_query']}\">\n" + "\n".join(snippets)
-                       + "\n</search_results>")
-        else:
-            context = (
-                "\n\n[No usable web search results were available. Do not guess: set every number, chapter, "
-                "episode count, date or arc name to null and say it is unverified.]"
-            )
+        snippets = [
+            # URLs stay out of the prompt (they are unscreened text and the model never needs them):
+            # evidence cites the result number and the app maps it back to the URL
+            f"[{i}] Title: {r.get('title')}\n    Text: {r.get('body')}"
+            for i, r in enumerate(results, 1)
+        ]
+        context = (f"\n\n<search_results query=\"{meta['search_query']}\">\n" + "\n".join(snippets)
+                   + "\n</search_results>")
 
         out = _complete(
             [{"role": "system", "content": SYSTEM_INSTRUCTION}, {"role": "user", "content": prompt + context}],
             input_payload.get("temperature", 0.2),
         )
-        meta.update(model=out["model"], skipped_models=out["skipped_models"])
+        meta["model"] = out["model"]
         return {"text": out["text"], "grounding_metadata": meta, "finish_reason": out["finish_reason"], "results": results}
 
     else:
