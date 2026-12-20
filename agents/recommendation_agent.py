@@ -83,7 +83,7 @@ Return ONLY the JSON block inside ```json and ``` code fence.
     try:
         data = extract_json_block(res["text"]) if res.get("text") else {}  # "": no search results, so no LLM call
     except Exception as e:
-        raise ValueError(f"Could not parse LLM recommendation response: {e}")
+        raise ValueError(f"Could not parse LLM recommendation response: {e}") from e
 
     # Keep the arc name and end chapter only when the model quoted the source text that states them
     claims = data.get("evidence") if isinstance(data.get("evidence"), dict) else {}

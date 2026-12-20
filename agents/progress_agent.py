@@ -204,10 +204,9 @@ def _search_manga(series_name: str) -> tuple[dict | None, str, list[str], list[A
         names = (titles.get("english"), titles.get("romaji"), series_name)
         aliases = list(dict.fromkeys(clean_text(n)[:200] for n in names if n and clean_text(n)[:200] != title))
         return media, title, aliases, _anime_entries(media)
-    if status_code == 404 or (status_code == 200 and not data.get("errors") and "error" not in data):
+    if status_code == 404 or (status_code == 200 and "error" not in data):
         return None, "", [], []  # AniList answered: no such title
-    errors = data.get("errors") or [{}]
-    detail = data.get("error") or errors[0].get("message") or "no details"
+    detail = data.get("error") or "no details"
     raise RuntimeError(f"AniList request failed (HTTP {status_code}): {str(detail)[:200]}")
 
 

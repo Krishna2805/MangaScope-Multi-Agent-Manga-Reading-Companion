@@ -483,7 +483,7 @@ class SecurityTest(Base):
             "anime:6": {"last_chapter": True},                           # bool is not a number
         }
         n, problems = tracker_agent.import_locked(json.dumps(bad))
-        self.assertEqual(n, 2)  # anime:1 and anime:2 are valid once the bad nested fields are dropped
+        self.assertEqual((n, len(problems)), (2, 4))  # anime:1 and anime:2 are valid once bad nested fields are dropped
         locked = tracker_agent.locked_mappings()
         self.assertEqual(sorted(locked), ["anime:1", "anime:2"])
         self.assertEqual((locked["anime:1"]["evidence"], locked["anime:2"]["sources"]), ({}, []))

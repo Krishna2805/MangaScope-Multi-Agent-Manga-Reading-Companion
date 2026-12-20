@@ -449,10 +449,7 @@ if st.session_state.report:
         score_html = ""
         if report.progress.user_score:
             score_val = report.progress.user_score
-            if isinstance(score_val, float):
-                formatted_score = int(score_val) if score_val.is_integer() else score_val
-            else:
-                formatted_score = score_val
+            formatted_score = int(score_val) if isinstance(score_val, float) and score_val.is_integer() else score_val
             suffix = "/100" if score_val > 10 else "/10"
             score_html = f'<div class="stat-pill">Score: <strong>{esc(formatted_score)}{suffix}</strong></div>'
         
@@ -604,7 +601,7 @@ if st.session_state.report:
 </div>
 """, unsafe_allow_html=True)
     elif report.community_context.agent_status == "skipped" and lookup_ok:
-        st.markdown(f"""
+        st.markdown("""
 <div class="result-card" style="border: 1px dashed rgba(102, 126, 234, 0.45);">
     <h3>💬 Community Buzz</h3>
     <div style="font-size: 0.95rem; color: #aaa; margin-top: 0.5rem; font-style: italic; margin-bottom: 1rem;">

@@ -478,7 +478,7 @@ def run(
                     pm = lookup(prev, "last_chapter")
                     if pm["last_chapter"]:
                         resume = pm["last_chapter"] + 1
-                elif resume is None and not previous:
+                elif resume is None:
                     resume = 1  # partway through the first adaptation: nothing to skip
 
         relevant = [x for x in mappings if x["confidence"] != "unknown"] or mappings

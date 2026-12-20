@@ -344,7 +344,7 @@ def _screen_results(results: list[dict], meta: dict) -> list[dict]:
 
 def _search(query: str, series_name: str, aliases: list[str] | None = None) -> dict:
     """Search ddgs, then Wikipedia; keep results that mention the series (or an alias) and pass the injection screen."""
-    meta = {"search_query": query, "sources": [], "search_status": "no_results", "search_error": None, "blocked": 0}
+    meta = {"search_query": query, "sources": [], "search_status": "no_results", "blocked": 0}
     keys = {k for k in map(_title_key, [series_name, *(aliases or [])]) if k}
     errors = []
     for engine, search_fn in (("ddgs", _live_web_search), ("wikipedia", _wikipedia_search)):
@@ -364,7 +364,7 @@ def _search(query: str, series_name: str, aliases: list[str] | None = None) -> d
             meta["search_status"] = "off_target"
         relevant = _screen_results(relevant, meta) if relevant else []
         if relevant:
-            meta.update(search_status="ok", sources=[r.get("href") for r in relevant if r.get("href")],
+            meta.update(search_status="ok", sources=[r["href"] for r in relevant],
                         search_error="; ".join(errors) or None)
             return {"meta": meta, "results": relevant}
         if meta["blocked"]:

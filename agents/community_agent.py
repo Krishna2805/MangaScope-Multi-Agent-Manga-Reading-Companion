@@ -92,7 +92,7 @@ Return ONLY the JSON block inside ```json and ``` code fence.
     try:
         data = extract_json_block(res["text"])
     except Exception as e:
-        raise ValueError(f"Could not parse LLM community response: {e}")
+        raise ValueError(f"Could not parse LLM community response: {e}") from e
 
     has_discussion = data.get("has_active_discussion") is True  # the string "false" is not a yes
     summary = str(data.get("top_discussion_summary") or "").strip()
@@ -102,9 +102,8 @@ Return ONLY the JSON block inside ```json and ``` code fence.
     # 2. If the summary matches or resembles the fallback string, force fallback
     # 3. If summary is too generic (e.g., less than 30 chars or just says "it's popular"), force fallback
     is_fallback_text = (
-        not summary 
+        len(summary) < 25
         or FALLBACK_SUMMARY.lower() in summary.lower()
-        or len(summary) < 25
         or "popular series" in summary.lower() and len(summary) < 50
     )
 
