@@ -3,7 +3,7 @@ Offline smoke tests for the MangaScope pipeline.
 
 No network, no API key, no real AniList account: AniList and the Groq/web-search tool are replaced
 by canned responses, and memory / mapping store / trace files are redirected to a temp folder.
-Run from the project folder:  python -m unittest discover -s tests -v
+Run from the project folder:  python -m pytest tests
 """
 
 import json
