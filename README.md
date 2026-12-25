@@ -110,7 +110,8 @@ Opens at `http://localhost:8501`. The included `.streamlit/config.toml` binds to
 Uses mocked AniList, wiki, and LLM responses (no network, API key, or AniList account required):
 
 ```bash
-python -m unittest discover -s tests -v
+pip install -r requirements-dev.txt
+python -m pytest tests
 ```
 
 ## Usage

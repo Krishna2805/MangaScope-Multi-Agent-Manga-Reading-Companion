@@ -122,7 +122,8 @@ def check_evidence(value, evidence, results: list[dict]):
         # The number must appear as a chapter number: after "chapter(s)"/"ch." within a short span, and not as
         # part of a decimal, price or larger number ("$178.99", "1780", "178 comments" do not count)
         number = rf"(?<![\d.$,]){value}(?![\d]|[.,]\d)"
-        present = re.search(rf"\b(?:chapters?|ch\.?)\b[^.$\n]{{0,40}}?{number}"  # "adapts chapters 1 to 60"
+        present = re.search(rf"\b(?:chapters?\b|ch\b\.?)[^.$\n]{{0,40}}?{number}"  # "adapts chapters 1 to 60", "ch. 60"
+                            rf"|\bch\.{value}(?![\d]|[.,]\d)"                   # "ch.60"
                             rf"|{number}\s+(?:manga\s+)?chapters?\b",             # "the first 60 chapters"
                             _loose(quote)) is not None
     else:
